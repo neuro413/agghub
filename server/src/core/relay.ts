@@ -172,8 +172,8 @@ function entryBuildResponse(format: EntryFormat, response: any, ir: any): any {
   return oaiConv.buildResponse(response)
 }
 
-function entryEncoder(format: EntryFormat, ir: any) {
-  if (format === 'anthropic') return anthConv.createStreamEncoder({ estimatePromptTokens: estimatePromptTokens(ir) })
+function entryEncoder(format: EntryFormat, ir: any, liveTools = false) {
+  if (format === 'anthropic') return anthConv.createStreamEncoder({ estimatePromptTokens: estimatePromptTokens(ir), liveTools })
   if (format === 'responses') return respConv.createStreamEncoder({ model: ir?.model, customToolNames: ir?.custom_tool_names })
   return oaiConv.createStreamEncoder()
 }
@@ -675,7 +675,7 @@ async function pipeResponse(ctx: RelayContext, state: AttemptState, response: gl
   if (!response.body) throw new UpstreamError(502, 'no response body from upstream')
   const passthrough = state.passthrough && !state.pseudo
   const decoder = passthrough ? null : state.adaptor.createStreamDecoder(state)
-  const encoder = entryEncoder(ctx.entryFormat, ctx.ir)
+  const encoder = entryEncoder(ctx.entryFormat, ctx.ir, state.channel.stream_tool_args)
   const transform: ChunkTransform | undefined = state.pseudo
     ? createPseudoThinkingTransform(settings, text => thinkingStore.save(text, settings.pseudo_thinking_store_max)) : undefined
   const observer = new StreamState(state.upstreamWire)

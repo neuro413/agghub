@@ -61,6 +61,7 @@ interface ChannelInput {
   request_compression?: RequestCompression | null
   always_retry?: boolean
   fake_stream?: boolean
+  stream_tool_args?: boolean
   proxy_pool?: boolean
   proxy_pool_include?: string | null
   proxy_pool_exclude?: string | null
@@ -203,8 +204,8 @@ channelsRouter.post('/', (req, res) => {
   const now = Date.now()
   const info = db
     .prepare(
-      `INSERT INTO channels (name, type, base_url, base_url_full, models_url, api_key, models, model_mapping, model_alias, priority, weight, status, region, timeout_ms, ua_override, ua_value, strip_headers, single_role, single_role_merge_system, single_role_exclude_last_user, key_mode, key_concurrency, key_cooldown_seconds, key_limit_threshold, key_race_single, request_compression, always_retry, fake_stream, proxy_pool, proxy_pool_include, proxy_pool_exclude, created_at, updated_at)
-       VALUES (@name, @type, @base_url, @base_url_full, @models_url, @api_key, @models, @model_mapping, @model_alias, @priority, @weight, @status, @region, @timeout_ms, @ua_override, @ua_value, @strip_headers, @single_role, @single_role_merge_system, @single_role_exclude_last_user, @key_mode, @key_concurrency, @key_cooldown_seconds, @key_limit_threshold, @key_race_single, @request_compression, @always_retry, @fake_stream, @proxy_pool, @proxy_pool_include, @proxy_pool_exclude, @created_at, @updated_at)`,
+      `INSERT INTO channels (name, type, base_url, base_url_full, models_url, api_key, models, model_mapping, model_alias, priority, weight, status, region, timeout_ms, ua_override, ua_value, strip_headers, single_role, single_role_merge_system, single_role_exclude_last_user, key_mode, key_concurrency, key_cooldown_seconds, key_limit_threshold, key_race_single, request_compression, always_retry, fake_stream, stream_tool_args, proxy_pool, proxy_pool_include, proxy_pool_exclude, created_at, updated_at)
+       VALUES (@name, @type, @base_url, @base_url_full, @models_url, @api_key, @models, @model_mapping, @model_alias, @priority, @weight, @status, @region, @timeout_ms, @ua_override, @ua_value, @strip_headers, @single_role, @single_role_merge_system, @single_role_exclude_last_user, @key_mode, @key_concurrency, @key_cooldown_seconds, @key_limit_threshold, @key_race_single, @request_compression, @always_retry, @fake_stream, @stream_tool_args, @proxy_pool, @proxy_pool_include, @proxy_pool_exclude, @created_at, @updated_at)`,
     )
     .run({
       name: input.name!.trim(),
@@ -230,6 +231,7 @@ channelsRouter.post('/', (req, res) => {
       request_compression: input.request_compression || null,
       always_retry: input.always_retry ? 1 : 0,
       fake_stream: input.fake_stream ? 1 : 0,
+      stream_tool_args: input.stream_tool_args ? 1 : 0,
       ...poolColumns(input),
       created_at: now,
       updated_at: now,
@@ -257,7 +259,7 @@ channelsRouter.put('/:id', (req, res) => {
        single_role=@single_role, single_role_merge_system=@single_role_merge_system, single_role_exclude_last_user=@single_role_exclude_last_user,
        key_mode=@key_mode, key_concurrency=@key_concurrency, key_cooldown_seconds=@key_cooldown_seconds,
        key_limit_threshold=@key_limit_threshold, key_race_single=@key_race_single,
-       request_compression=@request_compression, always_retry=@always_retry, fake_stream=@fake_stream, ban_until=@ban_until,
+       request_compression=@request_compression, always_retry=@always_retry, fake_stream=@fake_stream, stream_tool_args=@stream_tool_args, ban_until=@ban_until,
        proxy_pool=@proxy_pool, proxy_pool_include=@proxy_pool_include, proxy_pool_exclude=@proxy_pool_exclude,
        updated_at=@updated_at
      WHERE id=@id`,
@@ -297,6 +299,7 @@ channelsRouter.put('/:id', (req, res) => {
     request_compression: input.request_compression !== undefined ? input.request_compression || null : existing.request_compression,
     always_retry: input.always_retry !== undefined ? (input.always_retry ? 1 : 0) : existing.always_retry ? 1 : 0,
     fake_stream: input.fake_stream !== undefined ? (input.fake_stream ? 1 : 0) : existing.fake_stream ? 1 : 0,
+    stream_tool_args: input.stream_tool_args !== undefined ? (input.stream_tool_args ? 1 : 0) : existing.stream_tool_args ? 1 : 0,
     ban_until: statusChanged ? null : existing.ban_until,
     ...poolColumns({ ...existing, ...input }),
     updated_at: Date.now(),
@@ -387,7 +390,7 @@ function channelFromInput(input: ChannelInput): Channel {
     ua_override: !!input.ua_override, ua_value: input.ua_value?.trim() || null, strip_headers: !!input.strip_headers,
     single_role: null, single_role_merge_system: false, single_role_exclude_last_user: false,
     key_mode: null, key_concurrency: 2, key_cooldown_seconds: 300, key_limit_threshold: 1, key_race_single: false, ban_until: null,
-    request_compression: null, always_retry: false, fake_stream: false, ...poolFields(input), created_at: now, updated_at: now,
+    request_compression: null, always_retry: false, fake_stream: false, stream_tool_args: false, ...poolFields(input), created_at: now, updated_at: now,
   }
 }
 

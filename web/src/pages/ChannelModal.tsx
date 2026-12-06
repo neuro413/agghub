@@ -91,6 +91,7 @@ interface FormState {
   request_compression: '' | RequestCompression
   always_retry: boolean
   fake_stream: boolean
+  stream_tool_args: boolean
   proxy_pool: boolean
   proxy_pool_include: string
   proxy_pool_exclude: string
@@ -140,7 +141,7 @@ function initForm(c: Channel | null): FormState {
       name: '', type: 'openai', base_url: '', base_url_full: false, models_url: '', api_key: '', models: '', mapping: '', aliases: [], priority: 0, weight: 1, region: '', timeout: '',
       ua_override: false, ua_value: '', strip_headers: false, single_role: false, single_role_mode: 'user', merge_system: false,
       exclude_last_user: false, multi_key: false, key_mode: 'poll', key_concurrency: '2', key_cooldown: '300', key_limit_threshold: '1', key_race_single: false,
-      request_compression: '', always_retry: false, fake_stream: false,
+      request_compression: '', always_retry: false, fake_stream: false, stream_tool_args: false,
       proxy_pool: false, proxy_pool_include: '', proxy_pool_exclude: '',
     }
   return {
@@ -173,6 +174,7 @@ function initForm(c: Channel | null): FormState {
     request_compression: c.request_compression ?? '',
     always_retry: !!c.always_retry,
     fake_stream: !!c.fake_stream,
+    stream_tool_args: !!c.stream_tool_args,
     proxy_pool: !!c.proxy_pool,
     proxy_pool_include: c.proxy_pool_include || '',
     proxy_pool_exclude: c.proxy_pool_exclude || '',
@@ -224,6 +226,7 @@ function buildPayload(f: FormState): Partial<Channel> {
     request_compression: f.request_compression || null,
     always_retry: f.always_retry,
     fake_stream: f.fake_stream,
+    stream_tool_args: f.type === 'vertex' && f.stream_tool_args,
     proxy_pool: f.proxy_pool,
     proxy_pool_include: f.proxy_pool_include.trim() || null,
     proxy_pool_exclude: f.proxy_pool_exclude.trim() || null,
@@ -803,6 +806,22 @@ export function ChannelModal({
           <span className="ah-mini ah-muted">{f.fake_stream ? '流式请求以非流式发往上游' : '关闭'}</span>
         </div>
       </Field>
+
+      {f.type === 'vertex' && (
+        <Field
+          label="流式工具调用"
+          hint={
+            f.stream_tool_args
+              ? '流式请求 Gemini 模型时开启 streamFunctionCallArguments，工具调用参数边生成边回传；Anthropic 格式入口会实时输出 tool_use 块（input_json_delta），OpenAI / Responses 入口按增量 arguments 输出。Vertex Claude 与假流式下不生效'
+              : '关闭时 Gemini 生成完整个工具调用后才一次性返回参数'
+          }
+        >
+          <div className="ah-row">
+            <Toggle checked={f.stream_tool_args} onChange={(v) => set('stream_tool_args', v)} />
+            <span className="ah-mini ah-muted">{f.stream_tool_args ? '工具参数流式回传' : '关闭'}</span>
+          </div>
+        </Field>
+      )}
 
       <PoolField
         enabled={f.proxy_pool}

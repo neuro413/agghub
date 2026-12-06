@@ -45,7 +45,11 @@ export const vertexAdaptor: Adaptor = {
   },
 
   buildRequest(channel, ir, upstreamModel, stream) {
-    if (!isClaudeModel(upstreamModel)) return vertexRequest(channel, upstreamModel, stream, gem.buildRequest(ir, upstreamModel))
+    if (!isClaudeModel(upstreamModel)) {
+      const body = gem.buildRequest(ir, upstreamModel)
+      if (stream && channel.stream_tool_args) gem.enableStreamFunctionCallArgs(body)
+      return vertexRequest(channel, upstreamModel, stream, body)
+    }
     const { model: _model, ...body } = anth.buildRequest(ir, upstreamModel)
     return vertexRequest(channel, upstreamModel, stream, { ...body, anthropic_version: 'vertex-2023-10-16', stream })
   },

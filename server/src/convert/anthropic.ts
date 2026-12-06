@@ -643,9 +643,10 @@ export function buildResponse(ir: any): any {
 // 每路 IR delta 映射到一个 Claude content block，按出现顺序分配 index，切换块类型前先发 content_block_stop。
 // Claude 的块不能交错写入，而 OpenAI 的并行工具参数是交错到达的：首个工具出现之前的文本 / 思考实时发出，
 // 之后的所有内容按首次出现顺序排队，终态时校验工具完整性再串行输出。
+// liveTools：上游保证工具调用串行到达（如 Vertex 流式工具参数）时，工具块随到随发，参数实时以 input_json_delta 输出。
 type QueuedTool = { id: string; name: string; kind: 'function' | 'custom'; args: string }
 
-export function createStreamEncoder(opts?: { estimatePromptTokens?: number }): StreamEncoder {
+export function createStreamEncoder(opts?: { estimatePromptTokens?: number; liveTools?: boolean }): StreamEncoder {
   let started = false
   let msgId = genId('msg')
   let model = ''
@@ -654,8 +655,10 @@ export function createStreamEncoder(opts?: { estimatePromptTokens?: number }): S
   // 用预估值占位，避免 Claude 客户端在 message_start 看到 input_tokens=0。
   let usage: any = { prompt_tokens: opts?.estimatePromptTokens || 0, completion_tokens: 0 }
 
-  let openKind: 'text' | 'thinking' | null = null
+  let openKind: 'text' | 'thinking' | 'tool' | null = null
   let openIndex = -1
+  /** liveTools 下当前打开的工具块 */
+  let openTool: QueuedTool | null = null
   let blockCounter = 0
   const tools = new Map<number, QueuedTool>()
   const queue: ({ tool: QueuedTool } | { delta: any })[] = []
@@ -680,9 +683,16 @@ export function createStreamEncoder(opts?: { estimatePromptTokens?: number }): S
     })
   }
 
+  const inputDelta = (partial_json: string): string =>
+    ev('content_block_delta', { type: 'content_block_delta', index: openIndex, delta: { type: 'input_json_delta', partial_json } })
+
   const closeBlock = (): string => {
     if (openKind === null) return ''
-    const out = ev('content_block_stop', { type: 'content_block_stop', index: openIndex })
+    let out = ''
+    // custom 工具的输入以 {"input":"..."} 包装，实时输出时在块结束处补齐
+    if (openKind === 'tool' && openTool?.kind === 'custom') out += inputDelta('"}')
+    out += ev('content_block_stop', { type: 'content_block_stop', index: openIndex })
+    openTool = null
     openKind = null
     openIndex = -1
     return out
@@ -735,6 +745,30 @@ export function createStreamEncoder(opts?: { estimatePromptTokens?: number }): S
     { type: 'input_json_delta', partial_json: tool.kind === 'custom' ? JSON.stringify({ input: tool.args }) : tool.args || '{}' },
   )
 
+  /** liveTools：新工具立即开块，参数片段直接写入当前工具块 */
+  const emitLiveTool = (call: any): string => {
+    const index = call.index ?? 0
+    const kind = call.type === 'custom' || call.custom ? 'custom' : 'function'
+    let tool = tools.get(index)
+    let out = ''
+    if (!tool) {
+      tool = { id: call.id || '', name: call.function?.name || call.custom?.name || '', kind, args: '' }
+      if (!tool.id || !tool.name) throw new Error('上游工具调用缺少 ID 或名称')
+      tools.set(index, tool)
+      out += closeBlock()
+      openIndex = blockCounter++
+      openKind = 'tool'
+      openTool = tool
+      out += ev('content_block_start', { type: 'content_block_start', index: openIndex, content_block: { type: 'tool_use', id: tool.id, name: tool.name, input: {} } })
+      if (tool.kind === 'custom') out += inputDelta('{"input":"')
+    }
+    const args = tool.kind === 'custom' ? call.custom?.input : call.function?.arguments
+    if (typeof args !== 'string' || !args) return out
+    if (openTool !== tool) throw new Error('上游工具调用参数交错到达，无法实时输出工具块')
+    tool.args += args
+    return out + inputDelta(tool.kind === 'custom' ? JSON.stringify(args).slice(1, -1) : args)
+  }
+
   return {
     encode(chunk) {
       model = chunk.model || model
@@ -742,6 +776,12 @@ export function createStreamEncoder(opts?: { estimatePromptTokens?: number }): S
       if (chunk.usage) usage = { ...usage, ...chunk.usage }
       const { tool_calls, ...delta } = chunk.choices?.[0]?.delta || {}
       let out = ensureStart()
+      if (opts?.liveTools) {
+        out += emitDelta(delta)
+        for (const call of Array.isArray(tool_calls) ? tool_calls : []) out += emitLiveTool(call)
+        if (chunk.choices?.[0]?.finish_reason) finishReason = chunk.choices[0].finish_reason
+        return out
+      }
       if (!queue.length) out += emitDelta(delta)
       else if (Object.keys(delta).length) queue.push({ delta })
       for (const call of Array.isArray(tool_calls) ? tool_calls : []) {

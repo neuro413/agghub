@@ -79,6 +79,7 @@ export interface ChannelRow {
   request_compression: string | null
   always_retry: number
   fake_stream: number
+  stream_tool_args: number
   proxy_pool: number
   proxy_pool_include: string | null
   proxy_pool_exclude: string | null
@@ -133,6 +134,8 @@ export interface Channel {
   always_retry: boolean
   /** 假流式：客户端流式请求时改用非流式请求上游，等待期间定时发 SSE 空帧保活，拿到完整响应后合成 SSE 下发 */
   fake_stream: boolean
+  /** 流式工具调用（仅 Vertex Gemini）：上游开启 streamFunctionCallArguments，工具参数边生成边回传，Anthropic 入口实时输出 tool_use 块 */
+  stream_tool_args: boolean
   /** 上游请求经内置 mihomo 代理池的节点发出（全局代理对该渠道不再生效） */
   proxy_pool: boolean
   /** 节点名包含关键词（逗号分隔，命中任一），null = 不限 */

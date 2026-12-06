@@ -80,6 +80,157 @@ const toolFailureText = (fr: string, msg: unknown): string => `Gemini 工具调�
 
 // ─────────────────────────── 响应 part → IR ───────────────────────────
 
+/** functionCall part → IR 工具调用 delta（参数文本由调用方给出）；签名封装进 reasoning_signature 并暂存 */
+function functionCallDelta(p: any, args: string): any {
+  const id = toolCallId(p.functionCall.id)
+  const name = p.functionCall.name
+  const delta: any = { tool_calls: [{ id, type: 'function', function: { name, arguments: args } }] }
+  if (typeof p.thoughtSignature === 'string' && p.thoughtSignature) {
+    signatureStore.save(id, name, p.thoughtSignature)
+    delta.reasoning_signature = encodeGeminiSignature(p.thoughtSignature, id)
+  }
+  return delta
+}
+
+// ─────────────────────────── 流式工具参数（streamFunctionCallArguments） ───────────────────────────
+// 开启后 functionCall 分多个 chunk 到达：首个带 name 与 willContinue=true，随后每个 chunk 的 partialArgs
+// 给出若干 { jsonPath, stringValue|numberValue|boolValue|nullValue, willContinue } 片段，
+// 字符串可能分多段续写（片段 willContinue=true），最后以 willContinue 缺省/false 的 functionCall 收尾。
+// 这里把「路径 + 值片段」按到达顺序直接写成 JSON 文本增量，对应 OpenAI 的 arguments 增量。
+
+type PathSeg = string | number
+
+/** 解析 $.a.b[0]['c d'] 形式的 JSONPath；不认识的写法返回 null */
+function parseJsonPath(path: unknown): PathSeg[] | null {
+  if (typeof path !== 'string' || path[0] !== '$') return null
+  const segs: PathSeg[] = []
+  let i = 1
+  while (i < path.length) {
+    if (path[i] === '.') {
+      let j = i + 1
+      while (j < path.length && path[j] !== '.' && path[j] !== '[') j++
+      if (j === i + 1) return null
+      segs.push(path.slice(i + 1, j))
+      i = j
+    } else if (path[i] === '[') {
+      const quote = path[i + 1]
+      if (quote === "'" || quote === '"') {
+        let j = i + 2
+        let key = ''
+        while (j < path.length && path[j] !== quote) {
+          if (path[j] === '\\' && j + 1 < path.length) j++
+          key += path[j++]
+        }
+        if (path[j + 1] !== ']') return null
+        segs.push(key)
+        i = j + 2
+      } else {
+        const j = path.indexOf(']', i)
+        const n = j < 0 ? NaN : Number(path.slice(i + 1, j))
+        if (!Number.isInteger(n) || n < 0) return null
+        segs.push(n)
+        i = j + 1
+      }
+    } else return null
+  }
+  return segs
+}
+
+const escapeJson = (s: string): string => JSON.stringify(s).slice(1, -1)
+
+/** 把 partialArgs 片段增量写成 JSON 文本：维护当前打开的容器栈，路径变化时关闭/打开对应容器 */
+class PartialArgsWriter {
+  /** 已打开的容器，frames[0] 为参数根对象；path[i] 是进入 frames[i + 1] 的路径段 */
+  private frames: { array: boolean; count: number }[] = [{ array: false, count: 0 }]
+  private path: PathSeg[] = []
+  /** 正在续写的字符串所在路径（序列化后比较） */
+  private openString: string | null = null
+
+  start(): string {
+    return '{'
+  }
+
+  push(frag: any): string {
+    const segs = parseJsonPath(frag?.jsonPath)
+    if (!segs?.length) return ''
+    const key = JSON.stringify(segs)
+    const isStr = typeof frag.stringValue === 'string'
+    let out = ''
+    if (this.openString !== null) {
+      if (this.openString === key) {
+        // 同一字符串的后续片段；不再续写（willContinue 缺省或空片段）时补上收尾引号
+        if (isStr) out += escapeJson(frag.stringValue)
+        if (!(isStr && frag.willContinue === true)) {
+          out += '"'
+          this.openString = null
+        }
+        return out
+      }
+      out += '"'
+      this.openString = null
+    }
+    let value: string
+    if (isStr) value = '"' + escapeJson(frag.stringValue) + (frag.willContinue === true ? '' : '"')
+    else if (typeof frag.numberValue === 'number' || typeof frag.numberValue === 'string') {
+      const n = Number(frag.numberValue)
+      value = Number.isFinite(n) ? JSON.stringify(n) : 'null'
+    } else if (typeof frag.boolValue === 'boolean') value = String(frag.boolValue)
+    else if ('nullValue' in frag) value = 'null'
+    else return out
+    out += this.moveTo(segs)
+    out += this.member(segs[segs.length - 1]) + value
+    if (isStr && frag.willContinue === true) this.openString = key
+    return out
+  }
+
+  /** 收尾：补齐未闭合的字符串与全部容器（含根对象） */
+  finish(): string {
+    let out = ''
+    if (this.openString !== null) {
+      out += '"'
+      this.openString = null
+    }
+    while (this.frames.length) out += this.frames.pop()!.array ? ']' : '}'
+    this.path = []
+    return out
+  }
+
+  /** 让当前容器栈对齐到叶子的父路径：关闭分叉之后的容器，再逐层打开缺少的容器 */
+  private moveTo(segs: PathSeg[]): string {
+    const parents = segs.length - 1
+    let common = 0
+    while (common < this.path.length && common < parents && this.path[common] === segs[common]) common++
+    let out = ''
+    while (this.path.length > common) {
+      this.path.pop()
+      out += this.frames.pop()!.array ? ']' : '}'
+    }
+    for (let i = common; i < parents; i++) {
+      const array = typeof segs[i + 1] === 'number'
+      out += this.member(segs[i]) + (array ? '[' : '{')
+      this.frames.push({ array, count: 0 })
+      this.path.push(segs[i])
+    }
+    return out
+  }
+
+  /** 在当前容器里开始一个新成员：必要时补逗号，对象成员写出键名 */
+  private member(seg: PathSeg): string {
+    const top = this.frames[this.frames.length - 1]
+    let out = top.count++ ? ',' : ''
+    if (!top.array) out += JSON.stringify(String(seg)) + ':'
+    return out
+  }
+}
+
+/** 流式请求开启工具参数流式回传：写入 toolConfig.functionCallingConfig.streamFunctionCallArguments（需有函数声明） */
+export function enableStreamFunctionCallArgs(body: any): void {
+  if (!Array.isArray(body?.tools) || !body.tools.some((t: any) => t?.functionDeclarations?.length)) return
+  const fcc = body.toolConfig?.functionCallingConfig || {}
+  if (fcc.mode === 'NONE') return
+  body.toolConfig = { ...body.toolConfig, functionCallingConfig: { ...fcc, streamFunctionCallArguments: true } }
+}
+
 /**
  * 单个 Gemini part → IR delta：思考分流到 reasoning_content，内联媒体转 markdown 图片；
  * functionCall 上的 thoughtSignature 封装进 reasoning_signature 并按工具调用 id 暂存。
@@ -89,14 +240,8 @@ function partToDelta(p: any): any | null {
   if (!p || typeof p !== 'object') return null
   if (p.thought === true) return p.text ? { reasoning_content: p.text } : null
   if (p.functionCall) {
-    const id = toolCallId(p.functionCall.id)
-    const name = p.functionCall.name
-    const delta: any = { tool_calls: [{ id, type: 'function', function: { name, arguments: JSON.stringify(p.functionCall.args ?? {}) } }] }
-    if (typeof p.thoughtSignature === 'string' && p.thoughtSignature) {
-      signatureStore.save(id, name, p.thoughtSignature)
-      delta.reasoning_signature = encodeGeminiSignature(p.thoughtSignature, id)
-    }
-    return delta
+    // 流式工具参数的收尾 part 是不带名字的空 functionCall，不能当成新的调用
+    return p.functionCall.name ? functionCallDelta(p, JSON.stringify(p.functionCall.args ?? {})) : null
   }
   if (p.inlineData) {
     const mime = p.inlineData.mimeType || ''
@@ -625,6 +770,54 @@ export function createStreamDecoder(model: string): StreamDecoder {
     choices: [{ index: 0, delta, finish_reason: finish }],
   })
 
+  // 流式工具参数：正在分片接收的函数调用
+  let streaming: { index: number; id: string; name: string; writer: PartialArgsWriter } | null = null
+
+  const finishStreaming = (): any[] => {
+    if (!streaming) return []
+    const { index, writer } = streaming
+    streaming = null
+    return [mk({ tool_calls: [{ index, function: { arguments: writer.finish() } }] })]
+  }
+
+  /** 处理流式工具参数协议下的 functionCall part：带 name 的开启新调用，其余续写当前调用 */
+  const streamFunctionCall = (p: any): any[] => {
+    const fc = p.functionCall
+    const out: any[] = []
+    if (fc.name) {
+      out.push(...finishStreaming())
+      const partial = Array.isArray(fc.partialArgs) || fc.willContinue === true
+      if (!partial) {
+        // 参数一次给全的普通调用
+        const delta = functionCallDelta(p, JSON.stringify(fc.args ?? {}))
+        delta.tool_calls[0].index = toolIndex++
+        produced = true
+        out.push(mk(delta))
+        return out
+      }
+      const writer = new PartialArgsWriter()
+      let args = writer.start()
+      for (const frag of fc.partialArgs || []) args += writer.push(frag)
+      const delta = functionCallDelta(p, args)
+      const call = delta.tool_calls[0]
+      call.index = toolIndex++
+      streaming = { index: call.index, id: call.id, name: call.function.name, writer }
+      produced = true
+      out.push(mk(delta))
+    } else if (streaming) {
+      let args = ''
+      for (const frag of Array.isArray(fc.partialArgs) ? fc.partialArgs : []) args += streaming.writer.push(frag)
+      const delta: any = args ? { tool_calls: [{ index: streaming.index, function: { arguments: args } }] } : {}
+      if (typeof p.thoughtSignature === 'string' && p.thoughtSignature) {
+        signatureStore.save(streaming.id, streaming.name, p.thoughtSignature)
+        delta.reasoning_signature = encodeGeminiSignature(p.thoughtSignature, streaming.id)
+      }
+      if (Object.keys(delta).length) out.push(mk(delta))
+    } else return out
+    if (fc.willContinue !== true) out.push(...finishStreaming())
+    return out
+  }
+
   return {
     push(evt) {
       let data: any
@@ -644,8 +837,15 @@ export function createStreamDecoder(model: string): StreamDecoder {
         out.push(mk({ role: 'assistant', content: '' }))
       }
       for (const p of cand?.content?.parts || []) {
+        const fc = p?.functionCall
+        if (fc && typeof fc === 'object' && (streaming || Array.isArray(fc.partialArgs) || fc.willContinue === true)) {
+          out.push(...streamFunctionCall(p))
+          continue
+        }
         const delta = partToDelta(p)
         if (!delta) continue
+        // 流式调用期间插入了其他内容：先收尾当前调用，保证工具块不与其他块交错
+        out.push(...finishStreaming())
         if (delta.tool_calls) delta.tool_calls[0].index = toolIndex++
         if (delta.content || delta.tool_calls) produced = true
         out.push(mk(delta))
@@ -654,6 +854,7 @@ export function createStreamDecoder(model: string): StreamDecoder {
       const blocked = !cand && data.promptFeedback?.blockReason
       if ((fr || blocked) && !finished) {
         finished = true
+        out.push(...finishStreaming())
         if (!produced) {
           if (TOOL_FAILURE_FINISH.has(fr)) throw new Error(toolFailureText(fr, cand.finishMessage))
           const refusal = blocked ? blockText(data.promptFeedback) : BLOCK_FINISH.has(fr) ? finishText(fr, cand.finishMessage) : ''
