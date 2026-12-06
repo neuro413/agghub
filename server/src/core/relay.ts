@@ -32,6 +32,7 @@ import { ResponsesSseLog, logResponsesBody } from './upstreamLog'
 import { readBodyText } from './bodyReader'
 import { StreamKeepAlive, createStreamWriter, openEventStream } from './streamWriter'
 import { StreamState, meaningfulDelta } from './streamState'
+import { LiveRequest, type LiveAttempt } from './liveMonitor'
 import { accumulateUsage, isEmptyIRResponse, isEmptyPassthroughBody, passthroughUsage, streamDeltaText } from './responseSemantics'
 import { OWNER_CALLER, callerSettings } from './caller'
 import { OutputMeter, accountOf, estimateIRPrompt, estimateReservePoints, findRatio, settleRequest } from './billing'
@@ -112,6 +113,8 @@ interface AttemptState extends UpstreamContext {
   proxyNode?: string
   /** 假流式：客户端要流式、渠道开启假流式，本次尝试按非流式请求上游 */
   fakeStream: boolean
+  /** 实时请求页的观测记录 */
+  live: LiveAttempt
 }
 
 type Description = Pick<AttemptState, 'adaptor' | 'upstreamModel' | 'upstreamWire' | 'passthrough'>
@@ -263,6 +266,7 @@ export async function handleRelay(ctx: RelayContext): Promise<void> {
   const keepAlive = ctx.stream && settings.stream_keepalive_ms > 0 ? new StreamKeepAlive(ctx.res, settings.stream_keepalive_ms) : undefined
   const requestId = randomUUID()
   const model = ctx.ir?.model
+  const live = new LiveRequest({ requestId, model, entryFormat: ctx.entryFormat, ir: ctx.ir, abort: reason => lifecycle.abort(reason) })
   // 超长模型名只截断写日志，不参与计费匹配
   const loggedModel = typeof model === 'string' ? model.slice(0, MAX_MODEL_LENGTH) : null
   const billedModel = typeof model === 'string' && model.length <= MAX_MODEL_LENGTH ? model : null
@@ -322,7 +326,7 @@ export async function handleRelay(ctx: RelayContext): Promise<void> {
     }, settings, requestId)
   }
 
-  const newState = (channel: Channel, description: Description, key: string): AttemptState => ({
+  const newState = (channel: Channel, description: Description, key: string, race: number): AttemptState => ({
     ...description, requestedModel: model, key, keyLabel: keyLabel(channel, key),
     channel: channel.key_mode ? { ...channel, api_key: key } : channel,
     lifecycle: new AttemptLifecycle(lifecycle.signal, channel.timeout_ms || settings.request_timeout_ms),
@@ -332,6 +336,10 @@ export async function handleRelay(ctx: RelayContext): Promise<void> {
     pseudo: description.passthrough && matchesPseudoThinking(ctx.entryFormat, description.upstreamWire, channel.id, model, settings),
     meter: new OutputMeter(),
     fakeStream: ctx.stream && channel.fake_stream,
+    live: live.attempt({
+      channel: channel.name, keyLabel: keyLabel(channel, key), upstreamModel: description.upstreamModel, upstreamWire: description.upstreamWire,
+      mode: !ctx.stream ? 'nonstream' : channel.fake_stream ? 'fake' : 'stream', race,
+    }),
   })
 
   try {
@@ -394,7 +402,7 @@ export async function handleRelay(ctx: RelayContext): Promise<void> {
         const keys = channel.key_mode !== 'race' ? usable.slice(0, 1)
           : channel.key_race_single ? usable.slice(0, 1).flatMap(key => Array<string>(channel.key_concurrency).fill(key))
             : pickRaceKeys(channel, usable, channel.key_concurrency)
-        const states = keys.map(key => newState(channel, description, key))
+        const states = keys.map(key => newState(channel, description, key, keys.length))
         if (states.length > 1) startRace(states)
         last = states[states.length - 1]
         attempts++
@@ -402,8 +410,11 @@ export async function handleRelay(ctx: RelayContext): Promise<void> {
         // 按结束先后排列；竞速落选的尝试不算失败
         const failures: { state: AttemptState; error: unknown }[] = []
         await Promise.all(states.map(state => runAttempt(ctx, state, settings, caller, lifecycle.signal, compressor, keepAlive).then(
-          outcome => { winner = { state, outcome } },
-          error => { if (!isRaceLost(error)) failures.push({ state, error }) },
+          outcome => { state.live.finish(null); winner = { state, outcome } },
+          error => {
+            state.live.finish(error, errorOutcome(error).error)
+            if (!isRaceLost(error)) failures.push({ state, error })
+          },
         )))
         let keyFailed = false
         let keyRetry = false
@@ -487,6 +498,7 @@ export async function handleRelay(ctx: RelayContext): Promise<void> {
     releaseReserve?.()
     const logged = record(final, false, last, points)
     lifecycle.dispose()
+    live.end()
     await logged
   }
 }
@@ -631,6 +643,7 @@ async function sendResponse(
   state.lifecycle.signal.throwIfAborted()
   let json: any
   try { json = JSON.parse(raw) } catch { throw new UpstreamResponseError('上游响应不是合法 JSON') }
+  state.live.body(json)
   // 先计量：即便后面判定空回复或转换失败，上游费用也已经产生
   state.usage = rawWireUsage(state.upstreamWire, json)
   if (state.upstreamWire === 'responses') logResponsesBody(state.upstream, json)
@@ -724,6 +737,7 @@ async function pipeResponse(ctx: RelayContext, state: AttemptState, response: gl
         upstreamLog.append(Buffer.from((event.event ? `event: ${event.event}\n` : '') + `data: ${event.data.replace(/\n/g, '\ndata: ')}\n\n`, 'utf8'))
       }
       const data = observer.observe(event)
+      state.live.feed(data, event.event)
       if (observer.failed) {
         // 公网端口不原样转发上游错误事件，统一走下方脱敏后的 encoder.fail
         if (opened && passthrough && caller.surface !== 'public') {
@@ -755,6 +769,9 @@ async function pipeResponse(ctx: RelayContext, state: AttemptState, response: gl
     const error = state.lifecycle.signal.aborted ? state.lifecycle.signal.reason : caught
     if (opened && !errorForwarded && !requestSignal.aborted) {
       try { await write(encoder.fail(clientError(caller, errorOutcome(error), settings))) } catch {}
+    } else if (opened && !errorForwarded && requestSignal.reason instanceof RequestStopped && requestSignal.reason.reason === 'admin_abort' && !ctx.res.writableEnded) {
+      // 管理员中断：请求信号已中止，绕过写入器直接补一个协议原生的错误事件，客户端不会以为正常结束
+      try { ctx.res.write(encoder.fail(clientError(caller, errorOutcome(error), settings))) } catch {}
     }
     throw error
   } finally {

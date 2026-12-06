@@ -14,6 +14,7 @@ import { UsersPage } from './pages/UsersPage'
 import { NoticesPage } from './pages/NoticesPage'
 import { StatsPage } from './pages/StatsPage'
 import { LogsPage } from './pages/LogsPage'
+import { LivePage } from './pages/LivePage'
 import { PreprocessPage } from './pages/PreprocessPage'
 import { RegexPacksPage } from './pages/RegexPacksPage'
 import { SettingsPage } from './pages/SettingsPage'
@@ -96,6 +97,7 @@ export default function App() {
               {tab === 'users' && <UsersPage initialQuery={query.get('q') ?? ''} />}
               {tab === 'notices' && <NoticesPage />}
               {tab === 'stats' && <StatsPage onOpenLogs={() => go('logs')} onSearchUsers={(q) => go('users', { q })} />}
+              {tab === 'live' && <LivePage />}
               {tab === 'logs' && <LogsPage />}
               {tab === 'preprocess' && <PreprocessPage />}
               {tab === 'packs' && <RegexPacksPage />}

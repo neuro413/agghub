@@ -1,10 +1,10 @@
 import type { Response } from 'express'
 
-/** race_lost：多 key 并发时其他 key 先出结果，本次尝试被主动中断 */
-export type StopReason = 'client_cancel' | 'request_deadline' | 'upstream_idle' | 'race_lost'
+/** race_lost：多 key 并发时其他 key 先出结果，本次尝试被主动中断；admin_abort：管理员在实时请求页强制中断 */
+export type StopReason = 'client_cancel' | 'request_deadline' | 'upstream_idle' | 'race_lost' | 'admin_abort'
 export class RequestStopped extends Error {
   constructor(readonly reason: StopReason) {
-    super({ client_cancel: '客户端中断了请求', request_deadline: '整次请求超过总时限', upstream_idle: '上游无数据超时', race_lost: '并发竞速落选' }[reason])
+    super({ client_cancel: '客户端中断了请求', request_deadline: '整次请求超过总时限', upstream_idle: '上游无数据超时', race_lost: '并发竞速落选', admin_abort: '管理员中断了请求' }[reason])
     this.name = 'RequestStopped'
   }
 }
@@ -41,6 +41,8 @@ export class RequestLifecycle {
     if (maxDuration > 0) this.timer = setTimeout(() => this.controller.abort(new RequestStopped('request_deadline')), maxDuration)
   }
   get elapsed(): number { return Math.round(performance.now() - this.started) }
+  /** 从外部中断整次请求（管理员强制中断） */
+  abort(reason: RequestStopped): void { if (!this.signal.aborted) this.controller.abort(reason) }
   dispose(): void {
     clearTimeout(this.timer)
     this.res.off('close', this.close)

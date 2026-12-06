@@ -1,0 +1,399 @@
+/* ── 实时请求（卡片墙 + 放大查看） ── */
+.ah-rt-conn {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+}
+.ah-rt-kpis {
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  margin-bottom: 18px;
+}
+@media (max-width: 880px) {
+  .ah-rt-kpis {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+}
+
+.ah-rt-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(340px, 1fr));
+  gap: 14px;
+}
+
+.ah-rt-card {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  min-width: 0;
+  padding: 14px 16px 12px;
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: var(--r-lg);
+  cursor: pointer;
+  transition: box-shadow var(--dur) var(--ease-out), border-color var(--dur) var(--ease-out), opacity var(--dur-slow) var(--ease-out);
+  animation: ah-fade-up var(--dur-slow) var(--ease-out);
+}
+.ah-rt-card:hover {
+  border-color: var(--border-strong);
+  box-shadow: var(--shadow-hover);
+}
+.ah-rt-card.is-streaming {
+  border-color: color-mix(in srgb, var(--accent) 45%, var(--border));
+}
+.ah-rt-card.is-success,
+.ah-rt-card.is-error,
+.ah-rt-card.is-cancelled,
+.ah-rt-card.is-aborted,
+.ah-rt-card.is-race_lost {
+  opacity: 0.72;
+}
+.ah-rt-card.is-error {
+  border-color: color-mix(in srgb, var(--err) 40%, var(--border));
+}
+
+.ah-rt-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+.ah-rt-model {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: var(--fs-md);
+}
+.ah-rt-upstream {
+  font-weight: 400;
+  color: var(--text-3);
+  font-size: var(--fs-sm);
+}
+.ah-rt-elapsed {
+  color: var(--text-2);
+  font-size: var(--fs-sm);
+}
+.ah-rt-stop {
+  width: 26px;
+  height: 26px;
+}
+
+/* 状态点：进行中的会呼吸，便于一眼区分 */
+.ah-rt-dot {
+  flex: none;
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: var(--text-3);
+}
+.ah-rt-dot.is-waiting {
+  background: var(--info);
+  animation: ah-rt-breathe 1.4s ease-in-out infinite;
+}
+.ah-rt-dot.is-streaming {
+  background: var(--accent);
+  animation: ah-rt-breathe 0.9s ease-in-out infinite;
+}
+.ah-rt-dot.is-success {
+  background: var(--ok);
+}
+.ah-rt-dot.is-error {
+  background: var(--err);
+}
+@keyframes ah-rt-breathe {
+  0%,
+  100% {
+    opacity: 1;
+  }
+  50% {
+    opacity: 0.45;
+  }
+}
+
+.ah-rt-meta,
+.ah-rt-detail-meta {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 5px;
+  min-width: 0;
+}
+.ah-rt-meta .ah-tag {
+  max-width: 160px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.ah-rt-q {
+  display: flex;
+  gap: 7px;
+  align-items: flex-start;
+  font-size: var(--fs-sm);
+  color: var(--text-2);
+}
+.ah-rt-q-label {
+  flex: none;
+  padding: 0 6px;
+  border-radius: 5px;
+  background: var(--info-soft);
+  color: var(--info-text);
+  font-size: 11.5px;
+  font-weight: 600;
+  line-height: 20px;
+}
+.ah-rt-q-text {
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+  word-break: break-word;
+  line-height: 20px;
+}
+
+/* 卡片缩略内容：固定高度，顶部渐隐 */
+.ah-rt-body {
+  position: relative;
+  height: 168px;
+  overflow: hidden;
+  padding: 8px 10px;
+  border-radius: var(--r-md);
+  background: var(--fill);
+  font-size: 12.5px;
+  line-height: 1.6;
+  word-break: break-word;
+  mask-image: linear-gradient(to bottom, transparent 0, #000 28px);
+}
+.ah-rt-seg {
+  white-space: pre-wrap;
+}
+.ah-rt-seg + .ah-rt-seg {
+  margin-top: 6px;
+}
+.ah-rt-seg.is-thinking {
+  color: var(--text-3);
+  font-style: italic;
+}
+.ah-rt-seg.is-tool .ah-rt-seg-text {
+  font-family: var(--font-mono);
+  font-size: 11.5px;
+  color: var(--text-2);
+}
+.ah-rt-seg.is-refusal {
+  color: var(--err-text);
+}
+.ah-rt-seg .ah-rt-label {
+  margin-right: 6px;
+}
+.ah-rt-placeholder {
+  color: var(--text-3);
+  font-size: var(--fs-sm);
+  padding: 4px 0;
+}
+
+.ah-rt-label {
+  display: inline-flex;
+  align-items: center;
+  height: 18px;
+  padding: 0 6px;
+  border-radius: 5px;
+  font-size: 11px;
+  font-weight: 600;
+  font-style: normal;
+  vertical-align: 1px;
+  white-space: nowrap;
+}
+.ah-rt-label.is-thinking {
+  background: var(--role-system-soft);
+  color: var(--role-system-text);
+}
+.ah-rt-label.is-tool {
+  background: var(--warn-soft);
+  color: var(--warn-text);
+}
+.ah-rt-label.is-refusal {
+  background: var(--err-soft);
+  color: var(--err-text);
+}
+.ah-rt-label.is-media {
+  background: var(--info-soft);
+  color: var(--info-text);
+}
+
+/* 输出中的闪烁光标 */
+.ah-rt-caret {
+  display: inline-block;
+  width: 7px;
+  height: 14px;
+  margin-left: 2px;
+  vertical-align: -2px;
+  border-radius: 1px;
+  background: var(--accent);
+  animation: ah-rt-blink 1s steps(2, start) infinite;
+}
+@keyframes ah-rt-blink {
+  to {
+    visibility: hidden;
+  }
+}
+
+.ah-rt-error {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: var(--fs-xs);
+  color: var(--err-text);
+}
+
+.ah-rt-foot {
+  display: flex;
+  gap: 14px;
+  font-size: var(--fs-xs);
+  color: var(--text-3);
+}
+.ah-rt-foot span:last-child {
+  margin-left: auto;
+}
+
+/* ── 放大查看 ── */
+.ah-rt-detail-stats {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 18px;
+  margin: 12px 0;
+  font-size: var(--fs-sm);
+  color: var(--text-2);
+}
+.ah-rt-detail-stats b {
+  color: var(--text);
+  margin-left: 4px;
+}
+.ah-rt-detail-q {
+  margin-bottom: 12px;
+  padding: 10px 12px;
+  border-radius: var(--r-md);
+  background: var(--info-soft);
+}
+.ah-rt-detail-q-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  margin-bottom: 6px;
+}
+.ah-rt-detail-q .ah-rt-q-label {
+  background: transparent;
+  padding: 0;
+}
+.ah-rt-detail-q-text {
+  max-height: 4.8em;
+  overflow: hidden;
+  white-space: pre-wrap;
+  word-break: break-word;
+  font-size: var(--fs-sm);
+  line-height: 1.6;
+}
+.ah-rt-detail-q.is-open .ah-rt-detail-q-text {
+  max-height: 320px;
+  overflow-y: auto;
+}
+.ah-rt-link {
+  border: 0;
+  background: none;
+  padding: 0;
+  color: var(--accent-text);
+  font-size: var(--fs-xs);
+  cursor: pointer;
+}
+.ah-rt-detail-error {
+  margin-bottom: 12px;
+  padding: 8px 12px;
+  border-radius: var(--r-md);
+  background: var(--err-soft);
+  color: var(--err-text);
+  font-size: var(--fs-sm);
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+.ah-rt-detail-error.is-soft {
+  background: var(--fill);
+  color: var(--text-2);
+}
+.ah-rt-detail-body {
+  max-height: 58vh;
+  min-height: 160px;
+  overflow-y: auto;
+  padding: 12px 14px;
+  border: 1px solid var(--border-soft);
+  border-radius: var(--r-md);
+  line-height: 1.7;
+}
+
+.ah-rt-block + .ah-rt-block {
+  margin-top: 12px;
+}
+.ah-rt-block-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  width: 100%;
+  padding: 0;
+  border: 0;
+  background: none;
+  text-align: left;
+  color: inherit;
+  font: inherit;
+}
+button.ah-rt-block-head {
+  cursor: pointer;
+}
+.ah-rt-block.is-thinking {
+  padding: 8px 12px;
+  border-left: 3px solid var(--role-system);
+  border-radius: 0 var(--r-md) var(--r-md) 0;
+  background: var(--fill);
+}
+.ah-rt-block.is-thinking .ah-rt-block-text {
+  margin-top: 6px;
+  max-height: 360px;
+  overflow-y: auto;
+  white-space: pre-wrap;
+  word-break: break-word;
+  color: var(--text-2);
+  font-size: var(--fs-sm);
+}
+.ah-rt-block.is-tool {
+  padding: 8px 12px;
+  border: 1px solid var(--border);
+  border-radius: var(--r-md);
+}
+.ah-rt-tool-name {
+  font-family: var(--font-mono);
+  font-size: var(--fs-sm);
+}
+.ah-rt-tool-args {
+  margin: 8px 0 0;
+  max-height: 320px;
+  overflow: auto;
+  padding: 8px 10px;
+  border-radius: var(--r-sm);
+  background: var(--fill);
+  font-family: var(--font-mono);
+  font-size: 12px;
+  line-height: 1.55;
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+.ah-rt-block.is-refusal {
+  padding: 8px 12px;
+  border-radius: var(--r-md);
+  background: var(--err-soft);
+  color: var(--err-text);
+  white-space: pre-wrap;
+}
+.ah-rt-plain {
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+.ah-rt-detail-body > .ah-rt-caret {
+  margin-top: 4px;
+}

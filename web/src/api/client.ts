@@ -250,4 +250,19 @@ export const api = {
     req<{ ok: boolean }>(`/pool/subscriptions/${id}${deleteNodes ? '?delete_nodes=1' : ''}`, { method: 'DELETE' }),
   poolRefreshSubscription: (id: number) => req<{ triggered: boolean }>(`/pool/subscriptions/${id}/update`, { method: 'POST' }),
   poolRefreshAll: () => req<{ triggered: number }>('/pool/subscriptions/update-all', { method: 'POST' }),
+
+  // ── 实时请求 ──
+  abortLive: (requestId: string) => req<{ ok: boolean }>(`/live/${encodeURIComponent(requestId)}/abort`, { method: 'POST' }),
+}
+
+/** 打开实时请求的 SSE 推送；带上访问令牌，返回原始响应供调用方逐行读取 */
+export async function openLiveStream(signal: AbortSignal): Promise<Response> {
+  const token = getStoredToken()
+  const r = await fetch(BASE + '/live/stream', { signal, headers: token ? { 'x-api-key': token } : {} })
+  if (r.status === 401) {
+    onUnauthorized?.()
+    throw new Error('需要访问令牌')
+  }
+  if (!r.ok || !r.body) throw new Error(`HTTP ${r.status}`)
+  return r
 }

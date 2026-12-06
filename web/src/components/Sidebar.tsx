@@ -7,6 +7,7 @@ import {
   IconLogs,
   IconMenu,
   IconPackage,
+  IconPulse,
   IconSettings,
   IconSidebar,
   IconStats,
@@ -14,7 +15,7 @@ import {
   IconWand,
 } from './Icons'
 
-export type TabKey = 'channels' | 'groups' | 'keys' | 'users' | 'notices' | 'stats' | 'logs' | 'preprocess' | 'packs' | 'pool' | 'settings'
+export type TabKey = 'channels' | 'groups' | 'keys' | 'users' | 'notices' | 'stats' | 'live' | 'logs' | 'preprocess' | 'packs' | 'pool' | 'settings'
 
 type TabDef = { key: TabKey; label: string; Icon: typeof IconChannels }
 
@@ -40,6 +41,7 @@ export const TAB_GROUPS: { label: string; tabs: TabDef[] }[] = [
     label: '观测',
     tabs: [
       { key: 'stats', label: '统计', Icon: IconStats },
+      { key: 'live', label: '实时请求', Icon: IconPulse },
       { key: 'logs', label: '请求日志', Icon: IconLogs },
     ],
   },

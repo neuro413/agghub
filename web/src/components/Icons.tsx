@@ -296,3 +296,15 @@ export const IconSidebar = (p: IconProps) => (
     <path d="M9 4v16" />
   </S>
 )
+
+export const IconPulse = (p: IconProps) => (
+  <S {...p}>
+    <path d="M3 12h4l2.5-6 5 12 2.5-6h4" />
+  </S>
+)
+
+export const IconStop = (p: IconProps) => (
+  <S {...p}>
+    <rect x="6" y="6" width="12" height="12" rx="2.5" />
+  </S>
+)
