@@ -117,6 +117,54 @@ test('D20: custom/function 黑名单完整移除定义、调用、结果，未�
   assert.ok(body.includes('keep') && body.includes('c2'))
 })
 
+test('提示词规则：文本被清空时移除空文本块，避免上游空 part 报错', () => {
+  const settings = {
+    ...getSettings(),
+    preprocess_rules: [{ id: 'r', enabled: true, source: 'regex' as const, pattern: "You are Claude Code, Anthropic's official CLI for Claude\\.", flags: 'g', replacement: '', roles: ['system' as const] }],
+  }
+  const meta = { entryFormat: 'anthropic' as const, channelId: 1, model: 'alias', passthrough: true }
+  // Claude：system 首块清空后整块移除，保留其余块与 cache_control；不再留下 text: ''
+  const claude: any = {
+    system: [
+      { type: 'text', text: "You are Claude Code, Anthropic's official CLI for Claude." },
+      { type: 'text', text: '其余系统提示', cache_control: { type: 'ephemeral' } },
+    ],
+    messages: [{ role: 'user', content: "You are Claude Code, Anthropic's official CLI for Claude." }],
+  }
+  applyPreprocess(claude, meta, settings)
+  assert.deepEqual(claude.system, [{ type: 'text', text: '其余系统提示', cache_control: { type: 'ephemeral' } }])
+  // roles 只限定 system：user 消息不受影响
+  assert.equal(claude.messages[0].content, "You are Claude Code, Anthropic's official CLI for Claude.")
+
+  // user 消息的文本块被清空：空块移除，整条被清空时补占位文本
+  const userClaude: any = {
+    system: [{ type: 'text', text: '保留' }],
+    messages: [
+      { role: 'user', content: [{ type: 'text', text: "You are Claude Code, Anthropic's official CLI for Claude." }, { type: 'text', text: '保留' }] },
+      { role: 'user', content: [{ type: 'text', text: "You are Claude Code, Anthropic's official CLI for Claude." }] },
+    ],
+  }
+  applyPreprocess(userClaude, meta, { ...settings, preprocess_rules: [{ ...settings.preprocess_rules[0], roles: ['user'] }] })
+  assert.deepEqual(userClaude.messages[0].content, [{ type: 'text', text: '保留' }])
+  assert.deepEqual(userClaude.messages[1].content, [{ type: 'text', text: '...' }])
+
+  // 系统提示仅一块且被清空：整个 system 字段移除
+  const claudeEmpty: any = { system: [{ type: 'text', text: "You are Claude Code, Anthropic's official CLI for Claude." }], messages: [{ role: 'user', content: 'hi' }] }
+  applyPreprocess(claudeEmpty, meta, settings)
+  assert.equal(claudeEmpty.system, undefined)
+
+  // OpenAI：数组正文里的文本块被清空同样移除，整条消息被清空时补占位文本
+  const chat: any = {
+    messages: [
+      { role: 'system', content: [{ type: 'text', text: "You are Claude Code, Anthropic's official CLI for Claude." }, { type: 'text', text: '保留' }] },
+      { role: 'user', content: [{ type: 'text', text: "You are Claude Code, Anthropic's official CLI for Claude." }] },
+    ],
+  }
+  applyPreprocess(chat, { ...meta, passthrough: false }, { ...settings, preprocess_rules: [{ ...settings.preprocess_rules[0], roles: ['system', 'user'] }] })
+  assert.deepEqual(chat.messages[0].content, [{ type: 'text', text: '保留' }])
+  assert.deepEqual(chat.messages[1].content, [{ type: 'text', text: '...' }])
+})
+
 test('提示词规则移除模式：命中即移除整条消息，工具调用与结果成对清理', () => {
   const run = (body: any, entryFormat: EntryFormat, rule: Partial<PreprocessRule>) => {
     const base: PreprocessRule = { id: 'r', enabled: true, source: 'regex', pattern: 'SECRET', flags: 'g', replacement: '', action: 'remove_message' }

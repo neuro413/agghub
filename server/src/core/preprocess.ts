@@ -17,20 +17,37 @@ const REDACTED_TYPES = new Set(['redacted_thinking'])
 // 可做文本替换的内容块类型：Chat/Claude 的 text，Responses 的 input_text / output_text
 const TEXT_PART_TYPES = new Set(['text', 'input_text', 'output_text'])
 
-/** 对 message.content（string 或 part 数组）里的文本应用替换函数，返回新结构（不 mutate 原 part）*/
+/**
+ * 对 message.content（string 或 part 数组）里的文本应用替换函数，返回新结构（不 mutate 原 part）。
+ * 文本被规则清空（原非空、替换后变空串）的文本块直接从数组移除：空 text 块会被 Claude 拒收，
+ * 经中转转 Gemini 时还会变成缺少 data 字段的空 part（required oneof field 'data' must have one initialized field）。
+ */
 function transformContentText(content: any, fn: (s: string) => string): any {
   if (content == null) return content
   if (typeof content === 'string') return fn(content)
   if (Array.isArray(content)) {
-    return content.map((p) => {
-      if (typeof p === 'string') return fn(p)
-      if (p && typeof p === 'object' && TEXT_PART_TYPES.has(p.type) && typeof p.text === 'string') {
-        return { ...p, text: fn(p.text) }
+    const out: any[] = []
+    for (const p of content) {
+      if (typeof p === 'string') {
+        const text = fn(p)
+        if (!(p && !text)) out.push(text)
+      } else if (p && typeof p === 'object' && TEXT_PART_TYPES.has(p.type) && typeof p.text === 'string') {
+        const text = fn(p.text)
+        if (!(p.text && !text)) out.push({ ...p, text })
+      } else {
+        out.push(p)
       }
-      return p
-    })
+    }
+    return out
   }
   return content
+}
+
+/** 数组正文被规则清空时补占位文本（沿用原文本块类型），避免上游拒绝空 content */
+function ensureNonEmptyBlocks(blocks: any[], original: any[]): any[] {
+  if (blocks.length) return blocks
+  const sample = original.find((p) => p && typeof p === 'object' && TEXT_PART_TYPES.has(p.type))
+  return [sample ? { ...sample, text: '...' } : { type: 'text', text: '...' }]
 }
 
 /** 过滤 Claude 消息的内容块；被清空的消息补占位文本，避免上游拒绝空 content */
@@ -88,6 +105,8 @@ export function transformMessageText(target: any, scope: TextScope, apply: (s: s
   // anthropic 直通的 top-level system 当作虚拟 role='system'（openai/ir 的 system 在 messages 内）
   if (target.system != null && (!roles || roles.has('system'))) {
     target.system = transformContentText(target.system, apply)
+    // 文本被规则全部清空的系统提示直接删除，不留空串 / 空数组
+    if (Array.isArray(target.system) ? !target.system.length : target.system === '') delete target.system
   }
   // responses 直通：instructions 视作 system；input 为字符串时视作单条 user
   if (typeof target.instructions === 'string' && (!roles || roles.has('system'))) {
@@ -115,13 +134,24 @@ export function transformMessageText(target: any, scope: TextScope, apply: (s: s
       const selected = !roles || roles.has(role)
       // Claude 将工具结果放在 user.content 中，角色按文本节点的语义区分。
       if (Array.isArray(msg.content)) {
-        msg.content = msg.content.map((part: any) => {
+        const original = msg.content
+        const out: any[] = []
+        for (const part of original) {
           if (part?.type === 'tool_result') {
-            return !roles || roles.has('tool') ? { ...part, content: transformContentText(part.content, apply) } : part
-          }
-          return selected ? transformContentText([part], apply)[0] : part
-        })
-      } else if (selected) msg.content = transformContentText(msg.content, apply)
+            if (!roles || roles.has('tool')) {
+              const content = transformContentText(part.content, apply)
+              out.push({ ...part, content: Array.isArray(content) ? ensureNonEmptyBlocks(content, part.content) : content })
+            } else out.push(part)
+          } else if (selected) {
+            // 文本被清空的文本块已被 transformContentText 移除，不再写回
+            out.push(...transformContentText([part], apply))
+          } else out.push(part)
+        }
+        msg.content = original.length ? ensureNonEmptyBlocks(out, original) : out
+      } else if (selected) {
+        const out = transformContentText(msg.content, apply)
+        msg.content = typeof msg.content === 'string' && msg.content && out === '' ? '...' : out
+      }
     }
   }
 }
