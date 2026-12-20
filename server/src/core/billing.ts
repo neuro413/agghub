@@ -19,10 +19,22 @@ export interface BillableUsage {
 export type QuotaCheck = { ok: true } | { ok: false; reason: 'total' | 'daily' }
 
 // 假名、CJK 统一表意文字（含扩展 A）、谚文、兼容表意文字、全角符号
-const CJK = /[\u3040-\u30ff\u3400-\u4dbf\u4e00-\u9fff\uac00-\ud7af\uf900-\ufaff\uff00-\uffef]/g
-
 function countCjk(text: string): number {
-  return text.match(CJK)?.length ?? 0
+  let count = 0
+  for (let i = 0; i < text.length; i++) {
+    const code = text.charCodeAt(i)
+    if (
+      (code >= 0x3040 && code <= 0x30ff)
+      || (code >= 0x3400 && code <= 0x4dbf)
+      || (code >= 0x4e00 && code <= 0x9fff)
+      || (code >= 0xac00 && code <= 0xd7af)
+      || (code >= 0xf900 && code <= 0xfaff)
+      || (code >= 0xff00 && code <= 0xffef)
+    ) {
+      count++
+    }
+  }
+  return count
 }
 
 /** 中日韩字符 1 个算 1 Token，其他 UTF-16 码元 4 个算 1 Token（向上取整） */
@@ -49,15 +61,23 @@ export class OutputMeter {
 
 /** 估算 IR 请求的输入 Token：全部消息文本、工具调用参数与工具定义（图片无法按文本估算，不计入） */
 export function estimateIRPrompt(ir: any): number {
-  const parts: string[] = []
+  // 分段累加，避免大上下文先 join 成一条超大字符串再统计
+  const meter = new OutputMeter()
+  let segments = 0
+  const add = (text: string) => {
+    if (segments > 0) meter.append(' ')
+    segments++
+    if (text) meter.append(text)
+  }
   for (const m of ir?.messages || []) {
-    parts.push(contentToText(m?.content))
+    add(contentToText(m?.content))
     for (const call of Array.isArray(m?.tool_calls) ? m.tool_calls : []) {
-      parts.push(String(call?.function?.name || ''), typeof call?.function?.arguments === 'string' ? call.function.arguments : '')
+      add(String(call?.function?.name || ''))
+      add(typeof call?.function?.arguments === 'string' ? call.function.arguments : '')
     }
   }
-  if (Array.isArray(ir?.tools) && ir.tools.length) parts.push(JSON.stringify(ir.tools))
-  return estimateTokens(parts.join(' '))
+  if (Array.isArray(ir?.tools) && ir.tools.length) add(JSON.stringify(ir.tools))
+  return meter.estimate
 }
 
 /** 未声明输出上限时按此预扣，与 Anthropic 入口的 DEFAULT_MAX_TOKENS 一致 */

@@ -11,12 +11,17 @@ liveRouter.get('/stream', (req, res) => {
   res.setHeader('X-Accel-Buffering', 'no')
   res.flushHeaders?.()
   const send = (payload: unknown) => {
-    if (!res.writableEnded) res.write(`data: ${JSON.stringify(payload)}\n\n`)
+    if (res.writableEnded || res.destroyed) return
+    // 防止慢网络客户端无限堆积内存缓冲：超过 2MB 待发队列时跳过增量推送
+    if (res.writableLength > 2 * 1024 * 1024) return
+    res.write(`data: ${JSON.stringify(payload)}\n\n`)
   }
   const { snapshot, unsubscribe } = subscribe(ops => send({ t: 'ops', now: Date.now(), ops }))
   send({ t: 'snapshot', now: Date.now(), items: snapshot })
   // 保活：防止反代在空闲时断开
-  const ping = setInterval(() => { if (!res.writableEnded) res.write(': ping\n\n') }, 15_000)
+  const ping = setInterval(() => {
+    if (!res.writableEnded && !res.destroyed && res.writableLength <= 2 * 1024 * 1024) res.write(': ping\n\n')
+  }, 15_000)
   req.on('close', () => {
     clearInterval(ping)
     unsubscribe()

@@ -1,10 +1,15 @@
 import { Router } from 'express'
 import { db } from '../db'
 import { rankDiscordGuilds } from '../core/users'
+import { logsRevision } from '../stats/recorder'
 
 export const statsRouter = Router()
 
 type Range = '24h' | '7d' | '30d'
+
+const STATS_CACHE_TTL_MS = 10_000
+const STATS_CACHE_MAX = 20
+const statsCache = new Map<string, { rev: string; expiresAt: number; payload: unknown }>()
 
 function rangeToParams(range: Range): { since: number; bucketMs: number; now: number } {
   const now = Date.now()
@@ -40,6 +45,14 @@ statsRouter.get('/', (req, res) => {
     extraArgs.push(req.query.source)
   }
   const extraSql = extra.length ? ` AND ${extra.join(' AND ')}` : ''
+
+  // 短期强一致缓存：日志有任何新增/删除时修订戳立即变化，既避开重复扫表又绝不返回旧数据
+  const rev = logsRevision()
+  const cacheKey = `${range}|${extraSql}|${extraArgs.join(',')}`
+  const cached = statsCache.get(cacheKey)
+  if (cached && cached.rev === rev && cached.expiresAt > now) {
+    return res.json(cached.payload)
+  }
 
   // 统计口径：只算每次客户端请求的「最终结果」(is_retry=0)，重试中的中间尝试不计入
   const overviewStmt = db.prepare(
@@ -150,20 +163,28 @@ statsRouter.get('/', (req, res) => {
     )
     .all(since, now, ...extraArgs) as { key_id: number; key_name: string; count: number; success: number; points: number }[]
 
-  // IP 分布：按 (IP, Key) 聚合后在内存归并，同时得到每个 IP 用过的 Key / 用户；未知 IP 归为 null 一组
+  // IP 分布：先在 SQL 里筛出 Top 50 的 IP，再仅对这 50 个 IP 按 (IP, Key) 聚合明细，避免海量 IP 全量进内存
   const ipKeyRows = db
     .prepare(
-      `SELECT g.*, u.username AS user_name FROM (
+      `WITH top_ips AS (
+         SELECT client_ip AS ip
+         FROM request_logs WHERE created_at >= ? AND created_at <= ? AND is_retry = 0${extraSql}
+         GROUP BY client_ip ORDER BY COUNT(*) DESC LIMIT 50
+       )
+       SELECT g.*, u.username AS user_name FROM (
          SELECT client_ip AS ip, key_id, MAX(key_name) AS key_name, MAX(user_id) AS user_id,
                 COUNT(*) AS count,
                 SUM(CASE WHEN status='success' THEN 1 ELSE 0 END) AS success,
                 COALESCE(SUM(total_tokens), 0) AS tokens,
                 COALESCE(SUM(quota_points), 0) AS points
-         FROM request_logs WHERE created_at >= ? AND created_at <= ? AND is_retry = 0${extraSql}
+         FROM request_logs
+         WHERE created_at >= ? AND created_at <= ? AND is_retry = 0${extraSql}
+           AND (client_ip IN (SELECT ip FROM top_ips WHERE ip IS NOT NULL)
+                OR (client_ip IS NULL AND EXISTS (SELECT 1 FROM top_ips WHERE ip IS NULL)))
          GROUP BY client_ip, key_id
        ) g LEFT JOIN users u ON u.id = g.user_id`,
     )
-    .all(since, now, ...extraArgs) as {
+    .all(since, now, ...extraArgs, since, now, ...extraArgs) as {
     ip: string | null; key_id: number | null; key_name: string | null; user_id: number | null; user_name: string | null
     count: number; success: number; tokens: number; points: number
   }[]
@@ -194,7 +215,7 @@ statsRouter.get('/', (req, res) => {
     )
     .all(since, now, ...extraArgs) as { ua: string | null; count: number; success: number; tokens: number; points: number }[]
 
-  res.json({
+  const payload = {
     range,
     bucketMs,
     since,
@@ -214,7 +235,10 @@ statsRouter.get('/', (req, res) => {
     by_key: byKey,
     by_ip: byIp,
     by_ua: byUa,
-  })
+  }
+  if (statsCache.size >= STATS_CACHE_MAX) statsCache.clear()
+  statsCache.set(cacheKey, { rev, expiresAt: now + STATS_CACHE_TTL_MS, payload })
+  res.json(payload)
 })
 
 // 服务器排名：来自用户最近一次 Discord 登录记录的服务器列表，不受时间范围和 Key 筛选影响

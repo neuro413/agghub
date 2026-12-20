@@ -50,20 +50,40 @@ function ensureNonEmptyBlocks(blocks: any[], original: any[]): any[] {
   return [sample ? { ...sample, text: '...' } : { type: 'text', text: '...' }]
 }
 
-/** 过滤 Claude 消息的内容块；被清空的消息补占位文本，避免上游拒绝空 content */
-function filterBlocks(target: any, keep: (block: any) => boolean): void {
+const regexCache = new Map<string, RegExp>()
+
+/** 编译并缓存规则正则，避免每次请求重复构造 RegExp */
+export function compileCachedRegex(pattern: string, flags: string): RegExp {
+  const key = `${flags}\0${pattern}`
+  let re = regexCache.get(key)
+  if (!re) {
+    re = new RegExp(pattern, flags)
+    if (regexCache.size >= 500) regexCache.clear()
+    regexCache.set(key, re)
+  }
+  return re
+}
+
+/** 过滤 Claude 消息的内容块；被清空的消息补占位文本，避免上游拒绝空 content。返回是否有改动。 */
+function filterBlocks(target: any, keep: (block: any) => boolean): boolean {
+  let changed = false
   for (const msg of target.messages || []) {
     if (!Array.isArray(msg?.content)) continue
     const filtered = msg.content.filter(keep)
-    if (filtered.length !== msg.content.length) msg.content = filtered.length ? filtered : [{ type: 'text', text: '...' }]
+    if (filtered.length !== msg.content.length) {
+      msg.content = filtered.length ? filtered : [{ type: 'text', text: '...' }]
+      changed = true
+    }
   }
+  return changed
 }
 
-/** 丢弃指定类型的思考块（仅对 anthropic 直通请求生效）；keepLast > 0 时保留最后 N 个 */
-function dropThinking(target: any, types: Set<string>, keepLast = 0): void {
+/** 丢弃指定类型的思考块（仅对 anthropic 直通请求生效）；keepLast > 0 时保留最后 N 个。返回是否有改动。 */
+function dropThinking(target: any, types: Set<string>, keepLast = 0): boolean {
   const blocks = (target.messages || []).flatMap((msg: any) => Array.isArray(msg?.content) ? msg.content : [])
   let remove = blocks.filter((b: any) => types.has(b?.type)).length - keepLast
-  filterBlocks(target, b => !(types.has(b?.type) && remove-- > 0))
+  if (remove <= 0) return false
+  return filterBlocks(target, b => !(types.has(b?.type) && remove-- > 0))
 }
 
 /** 规则通用限定范围（渠道 / 入口格式 / 模型 / 调用来源），PreprocessRule / ToolFilterRule / ParamRule 共用 */
@@ -83,13 +103,17 @@ export function ruleMatchesMeta(rule: RuleScope, meta: Pick<PreprocessMeta, 'ent
   return true
 }
 
-function applyRule(target: any, rule: PreprocessRule): void {
-  const re = new RegExp(rule.pattern, rule.flags || 'g')
+function applyRule(target: any, rule: PreprocessRule): boolean {
+  const re = compileCachedRegex(rule.pattern, rule.flags || 'g')
   const replacement = rule.replacement
+  let changed = false
   transformMessageText(target, rule, (s) => {
     re.lastIndex = 0
-    return s.replace(re, replacement)
+    const out = s.replace(re, replacement)
+    if (out !== s) changed = true
+    return out
   })
+  return changed
 }
 
 /** 消息文本的角色 / 深度限定，提示词规则与正则包的正则步骤共用 */
@@ -210,7 +234,7 @@ function stripDeadTools(msg: any, dead: Set<string>): boolean {
  * 角色、深度与判断的文本范围同 applyRule；被移除内容带有工具调用 / 结果时，配对的另一半一并移除，避免上游因配对缺失拒绝请求。
  */
 export function removeMatchedMessages(target: any, rule: Pick<PreprocessRule, 'pattern' | 'flags' | 'roles' | 'depth'>): boolean {
-  const re = new RegExp(rule.pattern, rule.flags || 'g')
+  const re = compileCachedRegex(rule.pattern, rule.flags || 'g')
   const roles = rule.roles?.length ? new Set(rule.roles) : null
   const on = (role: string): boolean => !roles || roles.has(role)
   const hit = (content: any): boolean => contentMatches(content, (s) => {
@@ -287,27 +311,45 @@ function toolName(tool: any): string | undefined {
   return tool?.function?.name || tool?.custom?.name || tool?.name
 }
 
-function filterToolDefinitions(tools: any[], blocked: Set<string>): any[] {
-  return tools.filter(tool => {
+function filterToolDefinitions(tools: any[], blocked: Set<string>): { list: any[]; changed: boolean } {
+  let changed = false
+  const list = tools.filter(tool => {
     if (tool?.type === 'namespace' && Array.isArray(tool.tools)) {
-      tool.tools = filterToolDefinitions(tool.tools, blocked)
-      return tool.tools.length > 0
+      const sub = filterToolDefinitions(tool.tools, blocked)
+      if (sub.changed) {
+        tool.tools = sub.list
+        changed = true
+      }
+      if (tool.tools.length === 0) {
+        changed = true
+        return false
+      }
+      return true
     }
-    return !blocked.has(toolName(tool) || '')
+    const keep = !blocked.has(toolName(tool) || '')
+    if (!keep) changed = true
+    return keep
   })
+  return { list, changed }
 }
 
-/** 从 Anthropic 格式请求体中移除被屏蔽的工具 */
-function filterToolsAnthropic(target: any, blocked: Set<string>): void {
+/** 从 Anthropic 格式请求体中移除被屏蔽的工具，返回是否有改动 */
+function filterToolsAnthropic(target: any, blocked: Set<string>): boolean {
+  let changed = false
   // 1. 移除 tools 定义
   if (Array.isArray(target.tools)) {
-    target.tools = target.tools.filter((t: any) => !blocked.has(t?.name))
-    if (target.tools.length === 0) delete target.tools
+    const kept = target.tools.filter((t: any) => !blocked.has(t?.name))
+    if (kept.length !== target.tools.length) {
+      changed = true
+      if (kept.length === 0) delete target.tools
+      else target.tools = kept
+    }
   }
 
   // 2. 处理 tool_choice
   if (target.tool_choice?.type === 'tool' && blocked.has(target.tool_choice.name)) {
     target.tool_choice = { type: 'auto' }
+    changed = true
   }
 
   // 3. 清理消息中的 tool_use / tool_result
@@ -318,67 +360,92 @@ function filterToolsAnthropic(target: any, blocked: Set<string>): void {
       if (b?.type === 'tool_use' && blocked.has(b.name)) blockedIds.add(b.id)
     }
   }
-  if (blockedIds.size) filterBlocks(target, b => !(b?.type === 'tool_use' && blockedIds.has(b.id)) && !(b?.type === 'tool_result' && blockedIds.has(b.tool_use_id)))
+  if (blockedIds.size && filterBlocks(target, b => !(b?.type === 'tool_use' && blockedIds.has(b.id)) && !(b?.type === 'tool_result' && blockedIds.has(b.tool_use_id)))) {
+    changed = true
+  }
+  return changed
 }
 
-/** 从 OpenAI / IR 格式请求体中移除被屏蔽的工具 */
-function filterToolsOpenAI(target: any, blocked: Set<string>): void {
+/** 从 OpenAI / IR 格式请求体中移除被屏蔽的工具，返回是否有改动 */
+function filterToolsOpenAI(target: any, blocked: Set<string>): boolean {
+  let changed = false
   // 1. 移除 tools 定义
   if (Array.isArray(target.tools)) {
-    target.tools = filterToolDefinitions(target.tools, blocked)
-    if (target.tools.length === 0) delete target.tools
+    const res = filterToolDefinitions(target.tools, blocked)
+    if (res.changed) {
+      changed = true
+      if (res.list.length === 0) delete target.tools
+      else target.tools = res.list
+    }
   }
 
   // 2. 处理 tool_choice
   if (blocked.has(toolName(target.tool_choice) || '')) {
     target.tool_choice = 'auto'
+    changed = true
   }
 
   // 3. 清理消息中的 tool_calls / tool role
-  if (!Array.isArray(target.messages)) return
+  if (!Array.isArray(target.messages)) return changed
   const blockedCallIds = new Set<string>()
   for (const msg of target.messages) {
     if (msg?.role !== 'assistant' || !Array.isArray(msg.tool_calls)) continue
     const orig = msg.tool_calls
-    msg.tool_calls = orig.filter((tc: any) => {
+    const kept = orig.filter((tc: any) => {
       if (blocked.has(toolName(tc) || '')) {
         if (tc.id) blockedCallIds.add(tc.id)
         return false
       }
       return true
     })
-    if (msg.tool_calls.length === 0) {
-      delete msg.tool_calls
-      if (msg.content == null || msg.content === '') msg.content = '...'
+    if (kept.length !== orig.length) {
+      changed = true
+      if (kept.length === 0) {
+        delete msg.tool_calls
+        if (msg.content == null || msg.content === '') msg.content = '...'
+      } else msg.tool_calls = kept
     }
   }
-  if (blockedCallIds.size === 0) return
-  target.messages = target.messages.filter((msg: any) => {
-    if (msg?.role === 'tool' && blockedCallIds.has(msg.tool_call_id)) return false
-    return true
-  })
+  if (blockedCallIds.size === 0) return changed
+  const keptMsgs = target.messages.filter((msg: any) => !(msg?.role === 'tool' && blockedCallIds.has(msg.tool_call_id)))
+  if (keptMsgs.length !== target.messages.length) {
+    target.messages = keptMsgs
+    changed = true
+  }
+  return changed
 }
 
-/** 从 Responses 格式请求体中移除被屏蔽的工具 */
-function filterToolsResponses(target: any, blocked: Set<string>): void {
+/** 从 Responses 格式请求体中移除被屏蔽的工具，返回是否有改动 */
+function filterToolsResponses(target: any, blocked: Set<string>): boolean {
+  let changed = false
   // 1. 移除 tools 定义（function / custom 按 name；命名空间内递归）
   if (Array.isArray(target.tools)) {
-    target.tools = filterToolDefinitions(target.tools, blocked)
-    if (target.tools.length === 0) delete target.tools
+    const res = filterToolDefinitions(target.tools, blocked)
+    if (res.changed) {
+      changed = true
+      if (res.list.length === 0) delete target.tools
+      else target.tools = res.list
+    }
   }
 
   // 2. 处理 tool_choice
   const tc = target.tool_choice
   if (tc && typeof tc === 'object') {
-    if ((tc.type === 'function' || tc.type === 'custom') && blocked.has(tc.name)) target.tool_choice = 'auto'
-    else if (tc.type === 'allowed_tools' && Array.isArray(tc.tools)) {
-      tc.tools = tc.tools.filter((x: any) => !blocked.has(x?.name))
-      if (tc.tools.length === 0) target.tool_choice = 'auto'
+    if ((tc.type === 'function' || tc.type === 'custom') && blocked.has(tc.name)) {
+      target.tool_choice = 'auto'
+      changed = true
+    } else if (tc.type === 'allowed_tools' && Array.isArray(tc.tools)) {
+      const kept = tc.tools.filter((x: any) => !blocked.has(x?.name))
+      if (kept.length !== tc.tools.length) {
+        changed = true
+        if (kept.length === 0) target.tool_choice = 'auto'
+        else tc.tools = kept
+      }
     }
   }
 
   // 3. 清理 input 中的调用记录与结果
-  if (!Array.isArray(target.input)) return
+  if (!Array.isArray(target.input)) return changed
   const blockedIds = new Set<string>()
   for (const it of target.input) {
     if ((it?.type === 'function_call' || it?.type === 'custom_tool_call') && blocked.has(it.name)) {
@@ -386,22 +453,38 @@ function filterToolsResponses(target: any, blocked: Set<string>): void {
       if (it.id) blockedIds.add(it.id)
     }
   }
-  target.input = target.input.filter((it: any) => {
+  const keptInput = target.input.filter((it: any) => {
     if ((it?.type === 'function_call' || it?.type === 'custom_tool_call') && blocked.has(it.name)) return false
     if ((it?.type === 'function_call_output' || it?.type === 'custom_tool_call_output') && blockedIds.has(it.call_id)) return false
     return true
   })
+  if (keptInput.length !== target.input.length) {
+    target.input = keptInput
+    changed = true
+  }
+  return changed
 }
 
-function applyToolFilter(target: any, meta: PreprocessMeta, settings: Settings): void {
+function applyToolFilter(target: any, meta: PreprocessMeta, settings: Settings): boolean {
   const blocked = collectBlockedTools(meta, settings)
-  if (blocked.size === 0) return
+  if (blocked.size === 0) return false
   const hadTools = Array.isArray(target.tools) && target.tools.length > 0
-  if (meta.passthrough && meta.entryFormat === 'anthropic') filterToolsAnthropic(target, blocked)
-  else if (meta.passthrough && meta.entryFormat === 'responses') filterToolsResponses(target, blocked)
-  else filterToolsOpenAI(target, blocked)
-  if (Array.isArray(target.custom_tool_names)) target.custom_tool_names = target.custom_tool_names.filter((name: string) => !blocked.has(name))
-  if (hadTools && !target.tools?.length && !target.hosted_tools?.length) delete target.tool_choice
+  let changed = false
+  if (meta.passthrough && meta.entryFormat === 'anthropic') changed = filterToolsAnthropic(target, blocked)
+  else if (meta.passthrough && meta.entryFormat === 'responses') changed = filterToolsResponses(target, blocked)
+  else changed = filterToolsOpenAI(target, blocked)
+  if (Array.isArray(target.custom_tool_names)) {
+    const kept = target.custom_tool_names.filter((name: string) => !blocked.has(name))
+    if (kept.length !== target.custom_tool_names.length) {
+      target.custom_tool_names = kept
+      changed = true
+    }
+  }
+  if (hadTools && !target.tools?.length && !target.hosted_tools?.length && target.tool_choice !== undefined) {
+    delete target.tool_choice
+    changed = true
+  }
+  return changed
 }
 
 /** 丢弃 thinking 的渠道/模型限定（空 = 全部），伪思考同样依赖它 */
@@ -412,18 +495,27 @@ export function dropThinkingScope(settings: Settings): RuleScope {
 /**
  * 对发往上游的请求体做预处理（在 relay 判定 passthrough 后、构造 upReq 前调用）。
  * target 为「直通的 rawBody 克隆」或「转换路径的 ir 克隆」；会就地修改 target，
- * 调用方须传入克隆体以保留请求日志中的客户端原始请求体。
+ * 调用方须传入克隆体以保留请求日志中的客户端原始请求体。返回是否有实际改动。
  */
-export function applyPreprocess(target: any, meta: PreprocessMeta, settings: Settings): void {
+export function applyPreprocess(target: any, meta: PreprocessMeta, settings: Settings): boolean {
+  let changed = false
   if (meta.passthrough && meta.entryFormat === 'anthropic') {
-    if (settings.drop_thinking && ruleMatchesMeta(dropThinkingScope(settings), meta)) dropThinking(target, THINKING_TYPES, settings.drop_thinking_keep_last)
-    if (settings.drop_redacted_thinking) dropThinking(target, REDACTED_TYPES)
+    if (settings.drop_thinking && ruleMatchesMeta(dropThinkingScope(settings), meta)) {
+      if (dropThinking(target, THINKING_TYPES, settings.drop_thinking_keep_last)) changed = true
+    }
+    if (settings.drop_redacted_thinking) {
+      if (dropThinking(target, REDACTED_TYPES)) changed = true
+    }
   }
-  applyToolFilter(target, meta, settings)
+  if (applyToolFilter(target, meta, settings)) changed = true
   for (const rule of settings.preprocess_rules) {
     if (!rule.enabled || !rule.pattern) continue
     if (!ruleMatchesMeta(rule, meta)) continue
-    if (rule.action === 'remove_message') removeMatchedMessages(target, rule)
-    else applyRule(target, rule)
+    if (rule.action === 'remove_message') {
+      if (removeMatchedMessages(target, rule)) changed = true
+    } else if (applyRule(target, rule)) {
+      changed = true
+    }
   }
+  return changed
 }

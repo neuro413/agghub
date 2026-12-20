@@ -20,12 +20,28 @@ export function safeEqual(a: string, b: string): boolean {
   return crypto.timingSafeEqual(left, right)
 }
 
+export interface TokenGuardRateLimit {
+  /** 返回当前请求方的剩余封禁秒数，未封禁返回 0 */
+  blockedSeconds: (req: Request) => number
+  /** 记录一次鉴权失败 */
+  recordFailure: (req: Request) => void
+}
+
 /** 令牌在保存时已规范化；空串表示关闭鉴权。获取设置通过参数注入，测试不必导入数据库模块。 */
-export function createTokenGuard(getToken: () => string) {
+export function createTokenGuard(getToken: () => string, rateLimit?: TokenGuardRateLimit) {
   return (req: Request, res: Response, next: NextFunction): void => {
     const token = getToken()
     if (!token) return next()
     if (safeEqual(extractToken(req), token)) return next()
+    if (rateLimit) {
+      const seconds = rateLimit.blockedSeconds(req)
+      if (seconds > 0) {
+        res.setHeader('Retry-After', String(seconds))
+        res.status(429).json({ error: { message: '鉴权失败次数过多，请稍后再试', type: 'rate_limit_error' } })
+        return
+      }
+      rateLimit.recordFailure(req)
+    }
     res.status(401).json({ error: { message: 'invalid access token', type: 'auth_error' } })
   }
 }

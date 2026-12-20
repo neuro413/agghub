@@ -1,3 +1,4 @@
+import { Agent, setGlobalDispatcher } from 'undici'
 import { createApp } from './app'
 import { HOST, PORT, PUBLIC_HOST, PUBLIC_PORT } from './config'
 import { getSettings } from './db'
@@ -6,6 +7,9 @@ import { recoverChannels } from './core/channelHealth'
 import { cleanupSessions } from './core/sessions'
 import { startProbes } from './core/availability'
 import { initPool } from './pool'
+
+// 取消 undici 默认 5 分钟的响应头/响应体超时，统一交由 RequestLifecycle 按用户配置控时
+setGlobalDispatcher(new Agent({ headersTimeout: 0, bodyTimeout: 0 }))
 
 if (PUBLIC_PORT && PUBLIC_PORT === PORT) throw new Error('AGGHUB_PUBLIC_PORT 不能与 PORT 相同')
 
@@ -22,13 +26,15 @@ const lan = createApp('lan')
 const onLanListening = () => {
   console.log(`🍊 AggHub 内网入口已启动: http://${HOST || 'localhost'}:${PORT}`)
 }
-if (HOST) lan.listen(PORT, HOST, onLanListening)
-else lan.listen(PORT, onLanListening)
+const lanServer = HOST ? lan.listen(PORT, HOST, onLanListening) : lan.listen(PORT, onLanListening)
+// 取消 Node 默认 5 分钟 requestTimeout，避免深度思考与长流式推理被底层提前掐断
+lanServer.requestTimeout = 0
 
 if (PUBLIC_PORT) {
-  createApp('public').listen(PUBLIC_PORT, PUBLIC_HOST, () => {
+  const publicServer = createApp('public').listen(PUBLIC_PORT, PUBLIC_HOST, () => {
     console.log(`🌐 AggHub 公网入口已启动: http://${PUBLIC_HOST}:${PUBLIC_PORT}（/v1 需要 API Key，/ 为用户门户）`)
   })
+  publicServer.requestTimeout = 0
   // 可用性页面只在门户里，没开公网端口时不测活
   startProbes()
 }

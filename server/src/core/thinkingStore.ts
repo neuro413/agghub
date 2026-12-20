@@ -21,6 +21,7 @@ CREATE TABLE IF NOT EXISTS thinking_store (
   kind       TEXT    NOT NULL DEFAULT 'text',
   payload    BLOB
 );
+CREATE INDEX IF NOT EXISTS idx_thinking_kind_created ON thinking_store(kind, created_at);
 `)
 
 const SIG_MAGIC = Buffer.from([0x12, 0xaf, 0x03, 0x0a, 0x63])
@@ -61,7 +62,7 @@ const insertStmt = db.prepare(
 const lookupStmt = db.prepare('SELECT thinking, kind, payload FROM thinking_store WHERE digest = ?')
 const countStmt = db.prepare('SELECT COUNT(*) AS n FROM thinking_store WHERE kind = ?')
 const listStmt = db.prepare(
-  'SELECT digest, thinking, created_at FROM thinking_store WHERE kind = ? ORDER BY created_at DESC LIMIT ? OFFSET ?',
+  'SELECT digest, substr(thinking, 1, ?) AS preview, length(thinking) AS length, created_at FROM thinking_store WHERE kind = ? ORDER BY created_at DESC LIMIT ? OFFSET ?',
 )
 const deleteStmt = db.prepare('DELETE FROM thinking_store WHERE digest = ?')
 const evictStmt = db.prepare(
@@ -142,11 +143,11 @@ export function list(
   limit: number,
   previewLen = 200,
 ): { signature: string; preview: string; length: number; created_at: number }[] {
-  const rows = listStmt.all('text', limit, offset) as { digest: Buffer; thinking: string; created_at: number }[]
+  const rows = listStmt.all(previewLen, 'text', limit, offset) as { digest: Buffer; preview: string; length: number; created_at: number }[]
   return rows.map((r) => ({
     signature: signatureOf(r.digest),
-    preview: r.thinking.slice(0, previewLen),
-    length: r.thinking.length,
+    preview: r.preview,
+    length: r.length,
     created_at: r.created_at,
   }))
 }

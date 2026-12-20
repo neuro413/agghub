@@ -21,7 +21,7 @@ import * as respConv from '../convert/responses'
 import * as gemConv from '../convert/gemini'
 import { cacheParts, emptyUsage, maxUsage, rawWireUsage, sumUsage } from '../convert/usage'
 import type { Caller, Channel, ChannelGroup, EntryFormat, IRUsage, PackTrace, Settings } from '../types'
-import { applyParamRules, matchParamRules } from './paramRules'
+import { applyParamRulesToObject, matchParamRules } from './paramRules'
 import { applySingleRole } from './singleRole'
 import { matchesPseudoThinking, applyPseudoThinkingRequest, createPseudoThinkingTransform, splitIRResponse } from './pseudoThinking'
 import type { ChunkTransform, ThinkingInjectEntry } from './pseudoThinking'
@@ -215,42 +215,62 @@ async function prepareRequest(ctx: RelayContext, state: AttemptState, settings: 
     source: caller.source, keyId: caller.key?.id ?? null,
   }
   const source = state.passthrough ? ctx.rawBody : ctx.ir
-  // 每次尝试独立复制；预处理与图片下载均不能回写原始请求或其他候选的输入。
-  const body = structuredClone(source)
-  const preprocess = settings.drop_thinking || settings.drop_redacted_thinking || settings.preprocess_rules.length || settings.tool_filter_rules.length || state.pseudo
-  if (state.pseudo) state.thinkingInject = applyPseudoThinkingRequest(body, settings, thinkingStore.lookup)
-  if (preprocess) applyPreprocess(body, meta, settings)
-  // 正则包排在普通规则之后；模板与脚本可能是异步的（如 fetch），结束后重置本次尝试的空闲计时
+  const preprocess = !!(settings.drop_thinking || settings.drop_redacted_thinking || settings.preprocess_rules.length || settings.tool_filter_rules.length || state.pseudo)
   const packs = settings.regex_packs.some(pack => pack.enabled)
+  const images = !state.passthrough && upstreamWire === 'gemini'
+  // 仅当本次尝试可能原地修改请求体时才深拷贝（anthropic/responses 直通适配器内部会清理字段）
+  const mayMutate = preprocess || packs || images || (state.passthrough && (ctx.entryFormat === 'anthropic' || ctx.entryFormat === 'responses'))
+  const body = mayMutate ? structuredClone(source) : source
+  let changed = false
+  if (state.pseudo) {
+    state.thinkingInject = applyPseudoThinkingRequest(body, settings, thinkingStore.lookup)
+    changed = true
+  }
+  if (preprocess && applyPreprocess(body, meta, settings)) changed = true
+  // 正则包排在普通规则之后；模板与脚本可能是异步的（如 fetch），结束后重置本次尝试的空闲计时
   if (packs) {
     const ua = ctx.rawHeaders?.['user-agent']
     const traces = await applyRegexPacks(body, settings.regex_packs, {
       meta, ua: ua ? String(ua) : null, headers: ctx.rawHeaders, channelName: channel.name, keyName: caller.key?.name ?? null,
       upstreamModel, stream: ctx.stream, signal: lifecycle.signal,
     })
-    if (traces.length) state.packTrace = traces
+    if (traces.length) {
+      state.packTrace = traces
+      if (traces.some(t => t.steps.some(step => step.status === 'changed'))) changed = true
+    }
     lifecycle.touch()
   }
-  const images = !state.passthrough && upstreamWire === 'gemini'
-  if (images) await resolveImageUrls(body, settings, lifecycle.signal, { restrictPrivate: caller.surface === 'public' })
-  let changed = (!!preprocess || packs || images) && JSON.stringify(body) !== JSON.stringify(source)
+  if (images && await resolveImageUrls(body, settings, lifecycle.signal, { restrictPrivate: caller.surface === 'public' })) changed = true
   const upstreamStream = ctx.stream && !state.fakeStream
   const request = state.passthrough
     ? adaptor.buildPassthroughRequest!(channel, body, upstreamModel, upstreamStream, ctx.rawHeaders)
     : adaptor.buildRequest(channel, body, upstreamModel, upstreamStream)
-  if (channel.single_role) {
-    const upstreamBody = JSON.parse(request.body)
-    const options = { mergeSystem: channel.single_role_merge_system, excludeLastUser: channel.single_role_exclude_last_user }
-    if (applySingleRole(upstreamBody, upstreamWire, channel.single_role, options)) {
-      request.body = JSON.stringify(upstreamBody)
-      changed = true
-    }
-  }
   const rules = matchParamRules(settings, meta)
-  if (rules.length) {
-    const result = applyParamRules(request.body, upstreamWire, rules)
-    for (const message of result.errors) console.warn(`[agghub] 参数操作已跳过: ${message}`)
-    if (result.body !== null) { request.body = result.body; changed = true }
+  if (channel.single_role || rules.length) {
+    // 合并 single_role 与参数规则为单次 JSON.parse / JSON.stringify，避免连环序列化开销
+    let upstreamBody: any
+    try {
+      upstreamBody = JSON.parse(request.body)
+    } catch {
+      if (rules.length) console.warn('[agghub] 参数操作已跳过: 上游请求体不是合法 JSON，参数规则未应用')
+      upstreamBody = null
+    }
+    if (upstreamBody !== null) {
+      let postChanged = false
+      if (channel.single_role) {
+        const options = { mergeSystem: channel.single_role_merge_system, excludeLastUser: channel.single_role_exclude_last_user }
+        if (applySingleRole(upstreamBody, upstreamWire, channel.single_role, options)) postChanged = true
+      }
+      if (rules.length) {
+        const result = applyParamRulesToObject(upstreamBody, upstreamWire, rules)
+        for (const message of result.errors) console.warn(`[agghub] 参数操作已跳过: ${message}`)
+        if (result.changed) postChanged = true
+      }
+      if (postChanged) {
+        request.body = JSON.stringify(upstreamBody)
+        changed = true
+      }
+    }
   }
   state.preprocessed = changed
   if (changed && settings.store_request_body) state.preprocessedBody = request.body
@@ -353,7 +373,7 @@ export async function handleRelay(ctx: RelayContext): Promise<void> {
     const modelCandidates = candidatesForModel(model, caller)
     if (!modelCandidates.length) throw new LocalRequestError(`没有可用渠道支持模型 ${model}`, 503)
     // 分组 UA 黑名单：按客户端原始 User-Agent 做关键词包含匹配，命中直接拒绝，不进入选路
-    const uaBlocked = uaBlacklistBlock(caller, model, ctx.rawHeaders?.['user-agent'] ? String(ctx.rawHeaders['user-agent']) : null)
+    const uaBlocked = uaBlacklistBlock(caller, model, ctx.rawHeaders?.['user-agent'] ? String(ctx.rawHeaders['user-agent']) : null, modelCandidates)
     if (uaBlocked !== null) throw new LocalRequestError(uaBlocked, 403)
     groupOf = candidateGroups(caller, modelCandidates, model)
     const account = accountOf(caller)
@@ -402,6 +422,8 @@ export async function handleRelay(ctx: RelayContext): Promise<void> {
         const keys = channel.key_mode !== 'race' ? usable.slice(0, 1)
           : channel.key_race_single ? usable.slice(0, 1).flatMap(key => Array<string>(channel.key_concurrency).fill(key))
             : pickRaceKeys(channel, usable, channel.key_concurrency)
+        // 重试间隔期间其他并发请求可能已把该渠道最后一个可用 key 熔断，及时跳出切到下一个候选渠道
+        if (!keys.length) break
         const states = keys.map(key => newState(channel, description, key, keys.length))
         if (states.length > 1) startRace(states)
         last = states[states.length - 1]

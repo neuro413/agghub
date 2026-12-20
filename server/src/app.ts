@@ -23,7 +23,7 @@ import { responsesEntry } from './entry/responses'
 import { createTokenGuard } from './core/accessToken'
 import { BACKGROUND_PATH, BRAND_ICON_PATH, serveBackground, serveBrandIcon } from './core/siteAssets'
 import { sendPortalHtml } from './core/siteHtml'
-import { createAdmission, createCallerResolver } from './core/caller'
+import { blockedSeconds, clientIp, createAdmission, createCallerResolver, limitKey, recordAuthFailure } from './core/caller'
 import { sendEntryError } from './core/entryError'
 import { precompressedAssets, responseCompression, staticOptions } from './core/responseCompression'
 import type { Surface } from './types'
@@ -55,9 +55,9 @@ const errorHandler: ErrorRequestHandler = (err, req, res, _next) => {
 /** 组装内网 app：管理 API + WebUI + 可匿名的 /v1 */
 function createLanApp(): Express {
   const app = express()
+  app.disable('x-powered-by')
   app.use(rejectDuplicatedSlash)
   app.use(responseCompression())
-  app.use(express.json({ limit: '50mb' }))
 
   app.get('/api/health', (_req, res) => {
     res.json({ ok: true, name: 'AggHub', ts: Date.now() })
@@ -67,8 +67,13 @@ function createLanApp(): Express {
   app.get(BRAND_ICON_PATH, serveBrandIcon)
   app.get(BACKGROUND_PATH, serveBackground)
 
-  // ── 访问令牌校验（内网默认 access_token 为空 = 不校验）──
-  app.use('/api', createTokenGuard(() => getSettings().access_token))
+  // ── 访问令牌校验（内网默认 access_token 为空 = 不校验；开启后按 IP 防爆破，先鉴权再解析 JSON）──
+  const adminLimitKey = (req: express.Request) => `admin:${limitKey(clientIp(req))}`
+  app.use('/api', createTokenGuard(() => getSettings().access_token, {
+    blockedSeconds: req => blockedSeconds(adminLimitKey(req)),
+    recordFailure: req => recordAuthFailure(adminLimitKey(req)),
+  }))
+  app.use('/api', express.json({ limit: '50mb' }))
 
   // ── 管理 API ──
   app.use('/api/channels', channelsRouter)
@@ -86,9 +91,10 @@ function createLanApp(): Express {
   app.use('/api/live', liveRouter)
   app.use('/api', metaRouter)
 
-  // ── 对外入口：先解析调用方，再在生成接口上做额度预检与限流 ──
+  // ── 对外入口：先解析调用方，再在生成接口上做额度预检与限流，鉴权通过后再解析请求体 ──
   app.use('/v1', createCallerResolver('lan', () => getSettings().access_token))
   app.post(GENERATION_PATHS, createAdmission())
+  app.use('/v1', express.json({ limit: '50mb' }))
   mountEntries(app)
 
   // ── 托管前端 + SPA 回退 ──

@@ -54,8 +54,12 @@ export type LiveOp =
 const RETAIN_MS = 30_000
 /** 推送合并间隔 */
 const FLUSH_MS = 100
-/** 单次尝试最多保留的输出字符数，超出后不再追加 */
+/** 有订阅者时单次尝试最多保留的输出字符数，超出后不再追加 */
 const MAX_CHARS = 1_000_000
+/** 无管理员订阅实时监控页时，单次尝试的正文保留上限（避免后台静默占用大量内存） */
+const IDLE_MAX_CHARS = 16_000
+/** 内存中保留的最大尝试条数上限，超出时优先淘汰最老的已结束记录 */
+const MAX_ATTEMPTS = 200
 /** 用户最后一条提问最多保留的字符数 */
 const MAX_QUESTION = 20_000
 
@@ -66,6 +70,19 @@ const requests = new Map<string, (reason: RequestStopped) => void>()
 const listeners = new Set<Listener>()
 let pending: LiveOp[] = []
 let flushTimer: ReturnType<typeof setTimeout> | null = null
+
+/** 尝试总数超限时，按插入顺序优先淘汰最老的已结束尝试 */
+function evictOverflowAttempts(): void {
+  if (attempts.size <= MAX_ATTEMPTS) return
+  for (const [id, attempt] of attempts) {
+    if (attempts.size <= MAX_ATTEMPTS) break
+    if (attempt.isEnded) {
+      attempt.cancelRetention()
+      attempts.delete(id)
+      emit({ t: 'remove', id })
+    }
+  }
+}
 
 function emit(op: LiveOp): void {
   if (!listeners.size) return
@@ -152,6 +169,7 @@ export class LiveRequest {
       status: 'waiting', error: null, blocks: [], chars: 0, truncated: false,
     })
     attempts.set(id, a)
+    evictOverflowAttempts()
     emit({ t: 'add', item: a.view() })
     return a
   }
@@ -167,7 +185,19 @@ export class LiveAttempt {
   /** Gemini 流式工具参数：上一个片段的 jsonPath，用于续写字符串 */
   private lastPath: string | null = null
   private ended = false
+  private retainTimer: ReturnType<typeof setTimeout> | null = null
   constructor(private v: LiveAttemptView) {}
+
+  get isEnded(): boolean {
+    return this.ended
+  }
+
+  cancelRetention(): void {
+    if (this.retainTimer) {
+      clearTimeout(this.retainTimer)
+      this.retainTimer = null
+    }
+  }
 
   view(): LiveAttemptView {
     return { ...this.v, blocks: this.v.blocks.map(b => ({ ...b })) }
@@ -180,8 +210,13 @@ export class LiveAttempt {
 
   /** 追加内容：带 key 时归入同 key 的块，否则接在同类的最后一块后面 */
   append(kind: LiveBlockKind, text: string, opts: { key?: string; name?: string } = {}): void {
-    if (this.ended || this.v.truncated) return
+    if (this.ended) return
     if (!text && !(opts.key && opts.name)) return
+    const limit = listeners.size > 0 ? MAX_CHARS : IDLE_MAX_CHARS
+    if (this.v.chars >= limit) {
+      if (!this.v.truncated) this.patch({ truncated: true })
+      return
+    }
     const blocks = this.v.blocks
     let i: number
     if (opts.key !== undefined && this.keyed.has(opts.key)) {
@@ -199,13 +234,13 @@ export class LiveAttempt {
     }
     this.lastKey = opts.key ?? null
     if (!text) return
-    const room = MAX_CHARS - this.v.chars
+    const room = limit - this.v.chars
     const part = text.length > room ? text.slice(0, room) : text
     blocks[i].text += part
     this.v.chars += part.length
     emit({ t: 'text', id: this.v.id, i, s: part })
     if (this.v.firstAt === null) this.patch({ firstAt: Date.now(), status: 'streaming' })
-    if (part.length < text.length) this.patch({ truncated: true })
+    if (part.length < text.length && !this.v.truncated) this.patch({ truncated: true })
   }
 
   /** 流式：喂入一个已解析的上游事件 */
@@ -383,10 +418,13 @@ export class LiveAttempt {
     }
     Object.assign(this.v, { status, endedAt: Date.now(), error: status === 'success' ? null : (message || (error instanceof Error ? error.message : String(error))).slice(0, 2000) })
     emit({ t: 'patch', id: this.v.id, patch: { status: this.v.status, endedAt: this.v.endedAt, error: this.v.error } })
-    setTimeout(() => {
+    this.retainTimer = setTimeout(() => {
+      this.retainTimer = null
       attempts.delete(this.v.id)
       emit({ t: 'remove', id: this.v.id })
-    }, RETAIN_MS).unref?.()
+    }, RETAIN_MS)
+    this.retainTimer.unref?.()
+    evictOverflowAttempts()
   }
 }
 

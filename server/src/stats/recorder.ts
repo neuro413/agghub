@@ -116,8 +116,20 @@ const insertStmt = db.prepare(
 
 type StorageSettings = Pick<Settings, 'store_request_body' | 'store_response_body'>
 
-/**
- * 写一条日志；大正文写入块存储（去重 + 压缩）。
+const maxLogIdStmt = db.prepare('SELECT COALESCE(MAX(id), 0) FROM request_logs').pluck()
+let logsMutationSeq = 0
+
+/** 标记日志表发生变更，供统计与下拉筛选项缓存即时失效 */
+export function bumpLogsVersion(): void {
+  logsMutationSeq++
+}
+
+/** 结合内存变更计数与主键最大 ID（O(1) B-Tree 查询）生成强一致修订戳 */
+export function logsRevision(): string {
+  return `${logsMutationSeq}:${maxLogIdStmt.get() as number}`
+}
+
+/** 写一条日志；大正文写入块存储（去重 + 压缩）。
  * 压缩在线程池执行，块先于日志行落库：日志行写入失败只会留下无引用的块，由 GC 回收；
  * 写入期间持有的块在 GC 中视为存活，避免日志行落库前被回收。
  */
@@ -195,6 +207,7 @@ export async function recordLog(e: LogEntry, snapshot?: StorageSettings): Promis
       proxy_node: e.proxy_node ?? null,
       ...refs,
     })
+    bumpLogsVersion()
   } finally {
     releaseBlobs(pins)
   }
@@ -250,6 +263,7 @@ async function runCleanup(): Promise<void> {
     if (n < 500) break
     await yieldTurn()
   }
+  if (removed) bumpLogsVersion()
   let freed = 0
   if (removed || Date.now() - lastGc >= 6 * 3_600_000) {
     freed = gcBlobs()
@@ -274,6 +288,7 @@ export function clearAllLogs(): void {
     db.exec('DELETE FROM request_logs')
     clearBlobs()
   })()
+  bumpLogsVersion()
   // 清空后整库重建，把文件立刻缩回去
   db.exec('VACUUM')
 }

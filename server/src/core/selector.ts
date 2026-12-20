@@ -72,10 +72,10 @@ export function candidateGroups(caller: Caller, channels: Channel[], model: stri
  * 遍历调用方分组里能服务该模型的「渠道 × 分组」组合，任一分组的黑名单命中即拒绝；
  * Key 的分组都不服务这个模型时返回 null（沿用「没有渠道支持该模型」的口径）；
  * owner（内网匿名）与测活不受 UA 黑名单限制。
- */export function uaBlacklistBlock(caller: Caller, model: string, userAgent: string | null | undefined): string | null {
+ */export function uaBlacklistBlock(caller: Caller, model: string, userAgent: string | null | undefined, prefiltered?: Channel[]): string | null {
   const groups = callerGroups(caller)
   if (!groups) return null
-  const candidates = enabledChannels().filter(c => channelSupportsModel(c, model))
+  const candidates = prefiltered ?? enabledChannels().filter(c => channelSupportsModel(c, model))
   for (const group of groups) {
     for (const channel of candidates) {
       if (!groupAllows(group, channel, model)) continue

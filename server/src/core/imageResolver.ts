@@ -25,15 +25,15 @@ interface ByteCounter {
   bytes: number
 }
 
-/** Gemini 只接受内联图片：把远程图片下载成 data URL。任一失败整体失败，由 relay 切换渠道。 */
-export async function resolveImageUrls(ir: any, settings: ImageSettings, signal: AbortSignal, options: ImageOptions = {}): Promise<void> {
+/** Gemini 只接受内联图片：把远程图片下载成 data URL。任一失败整体失败，由 relay 切换渠道。返回是否改写了请求体。 */
+export async function resolveImageUrls(ir: any, settings: ImageSettings, signal: AbortSignal, options: ImageOptions = {}): Promise<boolean> {
   const parts: any[] = []
   for (const message of ir?.messages || []) {
     for (const part of Array.isArray(message.content) ? message.content : []) {
       if (part?.type === 'image_url') parts.push(part)
     }
   }
-  if (!parts.length) return
+  if (!parts.length) return false
   const urlOf = (part: any): string => typeof part.image_url === 'string' ? part.image_url : part.image_url?.url || ''
   // 只限制真正需要下载的远程地址；内联 data URL 已在请求体里，同一地址只下载一次
   const remote = new Set(parts.map(urlOf).filter(url => !url.startsWith('data:')))
@@ -45,9 +45,13 @@ export async function resolveImageUrls(ir: any, settings: ImageSettings, signal:
     return downloads.get(url)!
   }
   const urls = await mapWithConcurrency(parts, MAX_IMAGE_CONCURRENCY, part => resolve(urlOf(part)))
+  let changed = false
   parts.forEach((part, i) => {
+    const prev = urlOf(part)
+    if (urls[i] !== prev) changed = true
     part.image_url = typeof part.image_url === 'string' ? urls[i] : { ...part.image_url, url: urls[i] }
   })
+  return changed
 }
 
 /** 简单的并发闸门：最多同时进行 limit 个下载任务，失败时整体抛出 */
@@ -124,11 +128,12 @@ async function downloadRestricted(url: string, settings: ImageSettings, signal: 
     await assertPublicUrl(current)
     let response: Response
     try {
+      // 公网模式始终直连走 safeLookup，不复用全局代理，避免代理侧 DNS 重绑定或探测内网
       response = await fetch(current, {
         signal: AbortSignal.any([signal, AbortSignal.timeout(15_000)]),
         redirect: 'manual',
         headers: { 'accept-encoding': 'identity' },
-        dispatcher: settings.proxy_url ? getProxyAgent(settings.proxy_url) : getSafeAgent(),
+        dispatcher: getSafeAgent(),
       } as RequestInit)
     } catch (error) {
       if (signal.aborted) throw signal.reason

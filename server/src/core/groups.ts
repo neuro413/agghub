@@ -1,4 +1,4 @@
-import { db } from '../db'
+import { db, onTableChange } from '../db'
 import type { ChannelGroup, ChannelGroupInput, ChannelGroupView, PortalUser } from '../types'
 
 interface GroupRow {
@@ -14,6 +14,11 @@ interface GroupRow {
   created_at: number
   updated_at: number
 }
+
+let groupsCache: ChannelGroup[] | null = null
+onTableChange('channel_groups', () => { groupsCache = null })
+
+const selectAllGroupsStmt = db.prepare('SELECT * FROM channel_groups ORDER BY sort ASC, name ASC')
 
 function parseArray(raw: string | null | undefined): unknown[] {
   if (!raw) return []
@@ -43,12 +48,14 @@ function rowToGroup(row: GroupRow): ChannelGroup {
 
 /** 全部分组，按排序、名称升序 */
 export function listGroups(): ChannelGroup[] {
-  return (db.prepare('SELECT * FROM channel_groups ORDER BY sort ASC, name ASC').all() as GroupRow[]).map(rowToGroup)
+  if (!groupsCache) {
+    groupsCache = (selectAllGroupsStmt.all() as GroupRow[]).map(rowToGroup)
+  }
+  return groupsCache.slice()
 }
 
 export function getGroup(name: string): ChannelGroup | null {
-  const row = db.prepare('SELECT * FROM channel_groups WHERE name = ?').get(name) as GroupRow | undefined
-  return row ? rowToGroup(row) : null
+  return listGroups().find(g => g.name === name) ?? null
 }
 
 /** 门户用户可用的分组：公开分组 + 分配给该用户的分组 */

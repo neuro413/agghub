@@ -11,6 +11,8 @@ export const db = new Database(DB_PATH)
 // 增量自动回收：删日志后能逐步归还空闲页而不用整库 VACUUM。只能在空库写入首页（切换 WAL）之前设置，已有库保持原状。
 if (db.pragma('page_count', { simple: true }) === 0) db.pragma('auto_vacuum = INCREMENTAL')
 db.pragma('journal_mode = WAL')
+// WAL 模式下 synchronous=NORMAL 兼顾断电安全与写入吞吐，大幅降低高频日志写入的 fsync 开销
+db.pragma('synchronous = NORMAL')
 db.pragma('busy_timeout = 5000')
 // checkpoint 后把 WAL 文件截回 4MB 以内，避免一次大事务后长期占着磁盘
 db.pragma('journal_size_limit = 4194304')
@@ -109,6 +111,7 @@ CREATE TABLE IF NOT EXISTS user_sessions (
   ip         TEXT
 );
 CREATE INDEX IF NOT EXISTS idx_sessions_user ON user_sessions(user_id);
+CREATE INDEX IF NOT EXISTS idx_sessions_expires ON user_sessions(expires_at);
 
 -- 每日签到：主键兜底并发重复签到
 CREATE TABLE IF NOT EXISTS user_checkins (
@@ -207,6 +210,7 @@ CREATE TABLE IF NOT EXISTS request_logs (
   quota_points INTEGER
 );
 CREATE INDEX IF NOT EXISTS idx_logs_created ON request_logs(created_at);
+CREATE INDEX IF NOT EXISTS idx_logs_final_created ON request_logs(created_at) WHERE is_retry = 0;
 CREATE INDEX IF NOT EXISTS idx_logs_channel ON request_logs(channel_id);
 CREATE INDEX IF NOT EXISTS idx_logs_model ON request_logs(model);
 CREATE INDEX IF NOT EXISTS idx_logs_status ON request_logs(status);
@@ -340,13 +344,59 @@ function decodeSetting(raw: string, fallback: unknown): unknown {
   }
 }
 
+// ── 进程内配置表缓存：用 SQLite 临时触发器感知任意写入（含直接 SQL 与测试写库），不修改磁盘表结构 ──
+export type CachedTable = 'settings' | 'channels' | 'channel_groups'
+const tableListeners: Record<CachedTable, Set<() => void>> = {
+  settings: new Set(),
+  channels: new Set(),
+  channel_groups: new Set(),
+}
+
+/** 订阅指定配置表的变更事件，用于失效内存缓存 */
+export function onTableChange(table: CachedTable, listener: () => void): void {
+  tableListeners[table].add(listener)
+}
+
+let settingsCache: Settings | null = null
+let channelsCache: Channel[] | null = null
+let enabledChannelsCache: Channel[] | null = null
+
+db.function('__agghub_cache_invalidate', (table: string) => {
+  if (table === 'settings') settingsCache = null
+  else if (table === 'channels') {
+    channelsCache = null
+    enabledChannelsCache = null
+  }
+  const listeners = tableListeners[table as CachedTable]
+  if (listeners) for (const fn of listeners) fn()
+  return 0
+})
+
+for (const table of ['settings', 'channels', 'channel_groups'] as const) {
+  for (const op of ['INSERT', 'UPDATE', 'DELETE'] as const) {
+    db.exec(
+      `CREATE TEMP TRIGGER IF NOT EXISTS __agghub_inv_${table}_${op.toLowerCase()}
+       AFTER ${op} ON ${table}
+       BEGIN SELECT __agghub_cache_invalidate('${table}'); END`,
+    )
+  }
+}
+
+const selectAllSettingsStmt = db.prepare('SELECT key, value FROM settings')
+const selectAllChannelsStmt = db.prepare('SELECT * FROM channels ORDER BY priority DESC, id ASC')
+const selectChannelByIdStmt = db.prepare('SELECT * FROM channels WHERE id = ?')
+
 // ── settings 读写 ───────────────────────────────────────
 export function getSettings(): Settings {
-  const settings: Record<string, unknown> = { ...DEFAULT_SETTINGS }
-  for (const { key, value } of db.prepare('SELECT key, value FROM settings').all() as { key: string; value: string }[]) {
-    if (Object.hasOwn(DEFAULT_SETTINGS, key)) settings[key] = decodeSetting(value, DEFAULT_SETTINGS[key as keyof Settings])
+  if (!settingsCache) {
+    const settings: Record<string, unknown> = { ...DEFAULT_SETTINGS }
+    for (const { key, value } of selectAllSettingsStmt.all() as { key: string; value: string }[]) {
+      if (Object.hasOwn(DEFAULT_SETTINGS, key)) settings[key] = decodeSetting(value, DEFAULT_SETTINGS[key as keyof Settings])
+    }
+    settingsCache = settings as unknown as Settings
   }
-  return settings as unknown as Settings
+  // 浅拷贝顶层对象，避免调用方覆盖顶层属性时污染缓存
+  return { ...settingsCache }
 }
 
 export function setSettings(patch: Record<string, unknown>): void {
@@ -354,6 +404,7 @@ export function setSettings(patch: Record<string, unknown>): void {
   db.transaction(() => {
     for (const [k, v] of Object.entries(patch)) up.run(k, encodeSetting(v))
   })()
+  settingsCache = null
 }
 
 // ── 渠道行 ↔ 应用对象 ──────────────────────────────────
@@ -422,19 +473,24 @@ export function rowToChannel(r: ChannelRow): Channel {
 
 /** 所有渠道（按优先级降序），含禁用 */
 export function allChannels(): Channel[] {
-  const rows = db
-    .prepare('SELECT * FROM channels ORDER BY priority DESC, id ASC')
-    .all() as ChannelRow[]
-  return rows.map(rowToChannel)
+  if (!channelsCache) {
+    const rows = selectAllChannelsStmt.all() as ChannelRow[]
+    channelsCache = rows.map(rowToChannel)
+  }
+  return channelsCache.slice()
 }
 
 /** 仅启用（status=1）的渠道 */
 export function enabledChannels(): Channel[] {
-  return allChannels().filter((c) => c.status === 1)
+  if (!enabledChannelsCache) {
+    enabledChannelsCache = allChannels().filter((c) => c.status === 1)
+  }
+  return enabledChannelsCache.slice()
 }
 
 export function getChannelById(id: number): Channel | null {
-  const row = db.prepare('SELECT * FROM channels WHERE id = ?').get(id) as ChannelRow | undefined
+  if (channelsCache) return channelsCache.find((c) => c.id === id) ?? null
+  const row = selectChannelByIdStmt.get(id) as ChannelRow | undefined
   return row ? rowToChannel(row) : null
 }
 

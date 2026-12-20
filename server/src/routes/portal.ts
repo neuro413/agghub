@@ -285,7 +285,7 @@ portalRouter.post('/password', wrap(async (req, res) => {
   if (!release) return fail(res, '请求过于频繁，请稍后再试', 429)
   try {
     const { old_password, new_password } = req.body ?? {}
-    if (typeof old_password !== 'string' || !(await verifyPassword(old_password, user.password_hash))) {
+    if (typeof old_password !== 'string' || passwordError(old_password) || !(await verifyPassword(old_password, user.password_hash))) {
       recordAuthFailure(userId)
       recordAuthFailure(ipId)
       return fail(res, '原密码错误')
@@ -407,7 +407,7 @@ portalRouter.delete('/keys/:id', (req, res) => {
 // ── 调用记录：只返回元数据，错误信息脱敏 ──
 portalRouter.get('/logs', (req, res) => {
   const size = Math.min(100, Math.max(1, Math.floor(Number(req.query.size)) || 20))
-  const page = Math.max(1, Math.floor(Number(req.query.page)) || 1)
+  const page = Math.min(10_000, Math.max(1, Math.floor(Number(req.query.page)) || 1))
   const where = ['user_id = ?', 'is_retry = 0']
   const args: unknown[] = [currentUser(res).id]
   const keyId = validId(String(req.query.key_id ?? ''))

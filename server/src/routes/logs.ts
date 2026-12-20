@@ -1,6 +1,6 @@
 import { Router } from 'express'
 import { db } from '../db'
-import { clearAllLogs, hydrateLogRow, LOG_BODY_FIELDS } from '../stats/recorder'
+import { bumpLogsVersion, clearAllLogs, hydrateLogRow, LOG_BODY_FIELDS, logsRevision } from '../stats/recorder'
 import type { LogBodyField } from '../types'
 
 export const logsRouter = Router()
@@ -10,10 +10,15 @@ const USER_NAME = '(SELECT username FROM users WHERE users.id = request_logs.use
 /** 门户用户绑定的 Discord 用户名 */
 const USER_DISCORD_NAME = '(SELECT discord_username FROM users WHERE users.id = request_logs.user_id) AS user_discord_name'
 
+const FACETS_TTL_MS = 30_000
+let facetsCache: { rev: string; expiresAt: number; payload: unknown } | null = null
+
 // 列表（不含大正文，节省流量；展开时再取详情）
 logsRouter.get('/', (req, res) => {
-  const limit = Math.min(Number(req.query.limit) || 50, 200)
-  const offset = Number(req.query.offset) || 0
+  const rawLimit = Math.floor(Number(req.query.limit))
+  const limit = Number.isFinite(rawLimit) && rawLimit > 0 ? Math.min(rawLimit, 200) : 50
+  const rawOffset = Math.floor(Number(req.query.offset))
+  const offset = Number.isFinite(rawOffset) && rawOffset > 0 ? rawOffset : 0
 
   const where: string[] = []
   const args: any[] = []
@@ -66,23 +71,38 @@ logsRouter.get('/', (req, res) => {
 
   const rows = db
     .prepare(
-      `SELECT id, created_at, channel_id, channel_name, entry_format, model, upstream_model,
-              status, status_code, latency_ms, request_id, attempt_latency_ms, first_token_ms,
-              response_body_truncated, upstream_response_body_truncated,
-              prompt_tokens, completion_tokens, total_tokens,
-              cache_read_tokens, cache_write_tokens,
-              retry_count, is_stream, error_message, client_error, preprocessed, pseudo_thinking,
-              source, key_id, key_name, client_ip, quota_points, user_id, group_name, channel_key, proxy_node, ${USER_NAME}, ${USER_DISCORD_NAME}
-       FROM request_logs ${whereSql}
-       ORDER BY created_at DESC LIMIT ? OFFSET ?`,
+      `SELECT l.id, l.created_at, l.channel_id, l.channel_name, l.entry_format, l.model, l.upstream_model,
+              l.status, l.status_code, l.latency_ms, l.request_id, l.attempt_latency_ms, l.first_token_ms,
+              l.response_body_truncated, l.upstream_response_body_truncated,
+              l.prompt_tokens, l.completion_tokens, l.total_tokens,
+              l.cache_read_tokens, l.cache_write_tokens,
+              l.retry_count, l.is_stream, l.error_message, l.client_error, l.preprocessed, l.pseudo_thinking,
+              l.source, l.key_id, l.key_name, l.client_ip, l.quota_points, l.user_id, l.group_name, l.channel_key, l.proxy_node,
+              u.username AS user_name, u.discord_username AS user_discord_name
+       FROM (
+         SELECT id, created_at, channel_id, channel_name, entry_format, model, upstream_model,
+                status, status_code, latency_ms, request_id, attempt_latency_ms, first_token_ms,
+                response_body_truncated, upstream_response_body_truncated,
+                prompt_tokens, completion_tokens, total_tokens,
+                cache_read_tokens, cache_write_tokens,
+                retry_count, is_stream, error_message, client_error, preprocessed, pseudo_thinking,
+                source, key_id, key_name, client_ip, quota_points, user_id, group_name, channel_key, proxy_node
+         FROM request_logs ${whereSql}
+         ORDER BY created_at DESC LIMIT ? OFFSET ?
+       ) l LEFT JOIN users u ON u.id = l.user_id`,
     )
     .all(...args, limit, offset)
 
   res.json({ total, limit, offset, items: rows })
 })
 
-// 可选项（供前端筛选下拉：出现过的模型 / 渠道）
+// 可选项（供前端筛选下拉：出现过的模型 / 渠道）；随日志修订戳强一致缓存，避免每次打开日志页全表扫三遍
 logsRouter.get('/facets', (_req, res) => {
+  const rev = logsRevision()
+  const now = Date.now()
+  if (facetsCache && facetsCache.rev === rev && facetsCache.expiresAt > now) {
+    return res.json(facetsCache.payload)
+  }
   const models = db
     .prepare(`SELECT model, COUNT(*) AS n FROM request_logs WHERE model IS NOT NULL GROUP BY model ORDER BY n DESC LIMIT 100`)
     .all() as { model: string; n: number }[]
@@ -98,7 +118,9 @@ logsRouter.get('/facets', (_req, res) => {
        WHERE key_id IS NOT NULL GROUP BY key_id ORDER BY n DESC LIMIT 100`,
     )
     .all() as { key_id: number; key_name: string; n: number }[]
-  res.json({ models, channels, keys })
+  const payload = { models, channels, keys }
+  facetsCache = { rev, expiresAt: now + FACETS_TTL_MS, payload }
+  res.json(payload)
 })
 
 // 单条详情：fields 为空时只取元数据，省略时维持完整详情接口。
@@ -117,7 +139,7 @@ logsRouter.get('/:id', (req, res) => {
 
 // 删除单条
 logsRouter.delete('/:id', (req, res) => {
-  db.prepare('DELETE FROM request_logs WHERE id = ?').run(Number(req.params.id))
+  if (db.prepare('DELETE FROM request_logs WHERE id = ?').run(Number(req.params.id)).changes > 0) bumpLogsVersion()
   res.json({ ok: true })
 })
 

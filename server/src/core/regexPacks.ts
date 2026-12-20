@@ -1,7 +1,7 @@
 import util, { isDeepStrictEqual } from 'node:util'
 import { createRequire } from 'node:module'
 import type { PackStepTrace, PackTrace, RegexPack, RegexPackInjectStep, RegexPackRegexStep, RegexPackScriptStep, RegexPackStep } from '../types'
-import { dropMessages, removeMatchedMessages, ruleMatchesMeta, transformMessageText, type PreprocessMeta } from './preprocess'
+import { compileCachedRegex, dropMessages, removeMatchedMessages, ruleMatchesMeta, transformMessageText, type PreprocessMeta } from './preprocess'
 import { compileCode, compileTemplate, stringify, type MacroEnv, type TemplateMatch, type TemplateRuntime } from './promptTemplate'
 
 /**
@@ -524,7 +524,7 @@ async function prepareRegex(step: RegexPackRegexStep, body: any, runtime: Runtim
   if (!step.pattern) return NOOP
   const targets = step.targets?.length ? step.targets : ['messages']
   if (step.action === 'remove_message') return () => removeMatchedMessages(body, step)
-  const re = new RegExp(step.pattern, step.flags || 'g')
+  const re = compileCachedRegex(step.pattern, step.flags || 'g')
   const template = compileTemplate(step.replacement)
   const visit = (apply: (s: string) => string): void => {
     if (targets.includes('messages')) transformMessageText(body, step, apply)
@@ -629,7 +629,7 @@ export async function packInactiveReason(run: PackRun, pack: RegexPack, body: an
   if (!source) return null
   const runtime = buildRuntime(run, packParams(pack), body, [])
   if (pack.when!.mode === 'regex') {
-    const re = new RegExp(pack.when!.source, (pack.when!.flags ?? '').replace(/[gy]/g, ''))
+    const re = compileCachedRegex(pack.when!.source, (pack.when!.flags ?? '').replace(/[gy]/g, ''))
     return re.test(runtime.view.system) ? null : '系统提示词未命中启用条件的正则'
   }
   return (await guarded(compileCode(source, true)(runtime.scope), signal)) ? null : '启用条件表达式的结果为假'

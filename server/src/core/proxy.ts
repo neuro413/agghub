@@ -6,7 +6,8 @@ const agents = new Map<string, ProxyAgent>()
 export function getProxyAgent(url: string): ProxyAgent {
   let agent = agents.get(url)
   if (!agent) {
-    agent = new ProxyAgent(url)
+    // 取消 undici 默认 5 分钟超时，由上层 AbortSignal 与 RequestLifecycle 统一控制
+    agent = new ProxyAgent({ uri: url, headersTimeout: 0, bodyTimeout: 0 })
     agents.set(url, agent)
   }
   return agent
