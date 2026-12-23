@@ -179,7 +179,6 @@ export function LogDetailModal({
           <LogMeta detail={detail} />
           {detail.request_id && <div className="ah-mini ah-muted">请求 ID：{detail.request_id} · 总耗时 {detail.latency_ms ?? 0}ms{detail.first_token_ms != null && ` · 首字 ${detail.first_token_ms}ms`} · 最后尝试 {detail.attempt_latency_ms ?? '—'}ms</div>}
           {!!(detail.response_body_truncated || detail.upstream_response_body_truncated) && <div role="note" className="ah-detail-empty">日志正文已截断，仅保存前缀；复制得到的也只有已保存内容。实际业务输出不受日志上限影响。</div>}
-          {detail.preprocessed_body?.includes('"contents"') && !showOriginal && <div className="ah-mini ah-muted">当前为 Gemini 上游请求体，请在「原始」标签查看 contents；切换原始请求可查看客户端对话。</div>}
           {(hasField('preprocessed_body') || !!detail.client_error) && (
             <div className="ah-pp-viewbar">
               <span className={`ah-pp-viewflag${showOriginal ? '' : ' is-pp'}`}>

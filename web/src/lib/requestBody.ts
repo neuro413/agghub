@@ -64,6 +64,90 @@ export function contentToText(content: any): string {
   return parts.join('\n')
 }
 
+function geminiPartToText(p: any): string {
+  if (p == null) return ''
+  if (typeof p === 'string') return p
+  if (typeof p !== 'object') return String(p)
+
+  if (p.thought === true) {
+    const t = typeof p.text === 'string' ? p.text : ''
+    return t ? `[thought]\n${t}` : '[thought]'
+  }
+  if (typeof p.text === 'string') return p.text
+
+  const inline = p.inlineData || p.inline_data
+  if (inline && typeof inline === 'object') {
+    const mime = inline.mimeType || inline.mime_type || ''
+    const kind = mime.startsWith('image/') ? 'image' : 'media'
+    return `[${kind}${mime ? ' ' + mime : ''}]`
+  }
+
+  const file = p.fileData || p.file_data
+  if (file && typeof file === 'object') {
+    const mime = file.mimeType || file.mime_type || ''
+    const uri = file.fileUri || file.file_uri || ''
+    const info = [mime, uri].filter(Boolean).join(' ')
+    return `[file${info ? ' ' + info : ''}]`
+  }
+
+  const fc = p.functionCall || p.function_call
+  if (fc && typeof fc === 'object') {
+    const args = typeof fc.args === 'string' ? fc.args : JSON.stringify(fc.args ?? {})
+    return `[function_call ${fc.name || ''}] ${args}`
+  }
+
+  const fr = p.functionResponse || p.function_response
+  if (fr && typeof fr === 'object') {
+    const header = fr.name ? `[function_response ${fr.name}]` : '[function_response]'
+    const chunks: string[] = []
+    if (fr.response !== undefined) {
+      chunks.push(typeof fr.response === 'string' ? fr.response : JSON.stringify(fr.response))
+    }
+    if (Array.isArray(fr.parts) && fr.parts.length) {
+      const nested = geminiPartsToText(fr.parts)
+      if (nested) chunks.push(nested)
+    }
+    return chunks.length ? `${header}\n${chunks.join('\n')}` : header
+  }
+
+  const execCode = p.executableCode || p.executable_code
+  if (execCode && typeof execCode === 'object') {
+    const lang = execCode.language ? ` ${execCode.language}` : ''
+    return `[executable_code${lang}]\n${execCode.code || ''}`
+  }
+
+  const execResult = p.codeExecutionResult || p.code_execution_result
+  if (execResult && typeof execResult === 'object') {
+    const outcome = execResult.outcome ? ` ${execResult.outcome}` : ''
+    return `[code_execution_result${outcome}]\n${execResult.output || ''}`
+  }
+
+  return JSON.stringify(p)
+}
+
+function geminiPartsToText(parts: any): string {
+  if (parts == null) return ''
+  if (typeof parts === 'string') return parts
+  if (!Array.isArray(parts)) return geminiPartToText(parts)
+  return parts.map(geminiPartToText).join('\n')
+}
+
+function isGeminiFunctionResponsePart(p: any): boolean {
+  return !!(p && typeof p === 'object' && (p.functionResponse || p.function_response))
+}
+
+function geminiContentRole(item: any): string {
+  const raw = typeof item?.role === 'string' ? item.role : ''
+  if (raw === 'model') return 'assistant'
+  if (raw === 'function' || raw === 'tool') return 'tool'
+  if (raw === 'system' || raw === 'developer') return 'system'
+  // Gemini 的工具结果按协议放在 role='user' 的 functionResponse 里，纯工具结果轮次按 tool 展示更直观
+  if ((!raw || raw === 'user') && Array.isArray(item?.parts) && item.parts.length > 0 && item.parts.every(isGeminiFunctionResponsePart)) {
+    return 'tool'
+  }
+  return raw || 'user'
+}
+
 export function parseConversation(rawBody: string | null): Block[] {
   if (!rawBody) return []
   let body: any
@@ -76,6 +160,20 @@ export function parseConversation(rawBody: string | null): Block[] {
   if (body.system) {
     const t = contentToText(body.system)
     blocks.push({ role: 'system', text: t, chars: t.length })
+  }
+  // Gemini：systemInstruction / system_instruction 视作 system，contents 为对话数组
+  const systemInst = body.systemInstruction ?? body.system_instruction
+  if (systemInst != null) {
+    const t = typeof systemInst === 'string'
+      ? systemInst
+      : Array.isArray(systemInst)
+        ? geminiPartsToText(systemInst)
+        : typeof systemInst === 'object' && 'parts' in systemInst
+          ? geminiPartsToText(systemInst.parts)
+          : contentToText(systemInst)
+    if (t || (typeof systemInst === 'object' && Array.isArray(systemInst.parts) && systemInst.parts.length > 0)) {
+      blocks.push({ role: 'system', text: t, chars: t.length })
+    }
   }
   // Responses：instructions 视作 system，input 为字符串或项数组
   if (typeof body.instructions === 'string' && body.instructions) {
@@ -115,6 +213,20 @@ export function parseConversation(rawBody: string | null): Block[] {
       blocks.push({ role: role || 'user', text: t, chars: t.length })
     }
   }
+  if (Array.isArray(body.contents)) {
+    for (const c of body.contents) {
+      if (typeof c === 'string') {
+        blocks.push({ role: 'user', text: c, chars: c.length })
+        continue
+      }
+      if (!c || typeof c !== 'object') continue
+      const role = geminiContentRole(c)
+      const t = 'parts' in c ? geminiPartsToText(c.parts)
+        : typeof c.text === 'string' ? c.text
+        : contentToText(c.content)
+      blocks.push({ role, text: t, chars: t.length })
+    }
+  }
   for (const m of body.messages || []) {
     if (!m || typeof m !== 'object') continue
     const t = contentToText(m.content)
@@ -130,7 +242,15 @@ export function paramsOf(rawBody: string | null): Record<string, any> | null {
     if (!body || typeof body !== 'object') return null
     const out: Record<string, any> = {}
     for (const [k, v] of Object.entries(body)) {
-      if (k === 'messages' || k === 'system' || k === 'input' || k === 'instructions') continue
+      if (
+        k === 'messages'
+        || k === 'system'
+        || k === 'input'
+        || k === 'instructions'
+        || k === 'contents'
+        || k === 'systemInstruction'
+        || k === 'system_instruction'
+      ) continue
       out[k] = v
     }
     return out
@@ -153,13 +273,29 @@ export function parseTools(rawBody: string | null): ToolInfo[] {
   try {
     const body = JSON.parse(rawBody)
     if (!body || !Array.isArray(body.tools)) return []
-    return body.tools
-      .map((t: any) => {
-        if (t?.function?.name) return { name: t.function.name, description: t.function.description }
-        if (t?.name) return { name: t.name, description: t.description }
-        return null
-      })
-      .filter(Boolean)
+    const out: ToolInfo[] = []
+    for (const t of body.tools) {
+      if (!t || typeof t !== 'object') continue
+      if (t.function?.name) {
+        out.push({ name: t.function.name, description: t.function.description })
+        continue
+      }
+      if (t.name) {
+        out.push({ name: t.name, description: t.description })
+        continue
+      }
+      const decls = t.functionDeclarations ?? t.function_declarations
+      if (Array.isArray(decls)) {
+        for (const d of decls) {
+          if (d?.name) out.push({ name: d.name, description: d.description })
+        }
+        continue
+      }
+      for (const hosted of ['googleSearch', 'google_search', 'codeExecution', 'code_execution', 'urlContext', 'url_context']) {
+        if (hosted in t) out.push({ name: hosted })
+      }
+    }
+    return out
   } catch {
     return []
   }
