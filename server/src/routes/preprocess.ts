@@ -1,4 +1,5 @@
 import { Router } from 'express'
+import { getBuiltinRegexPacks } from '../core/builtinRegexPacks'
 import { applyParamRulesToObject } from '../core/paramRules'
 import { createPackRun, executePack, packInactiveReason } from '../core/regexPacks'
 import { getSettings } from '../db'
@@ -9,6 +10,11 @@ import * as respConv from '../convert/responses'
 import type { EntryFormat, PackTestResult, ParamRule, RegexPack, WireFormat } from '../types'
 
 export const preprocessRouter = Router()
+
+// 获取内置正则包列表（用于前端「内置预设」一键添加或还原默认）
+preprocessRouter.get('/builtin-packs', (_req, res) => {
+  res.json(getBuiltinRegexPacks())
+})
 
 // 正则包试运行：把一个（可以是尚未保存的）包应用到给定请求体上，返回改写结果与各步骤状态。
 // 不发请求、不落库，但包里的模板与脚本会真实执行，fetch 等副作用同样会发生。

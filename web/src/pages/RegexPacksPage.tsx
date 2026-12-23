@@ -4,6 +4,7 @@ import { Button, IconButton } from '../components/Button'
 import { Card } from '../components/Card'
 import { Field, Input, Select, Textarea } from '../components/Form'
 import { IconCopy, IconExternal, IconGrip, IconPlus, IconTrash } from '../components/Icons'
+import { Modal } from '../components/Modal'
 import { PageHead } from '../components/PageHead'
 import { Toggle } from '../components/Toggle'
 import { useToast } from '../components/Toast'
@@ -95,6 +96,8 @@ export function RegexPacksPage() {
   const [tab, setTab] = useState<Tab>('steps')
   const [dirty, setDirty] = useState(false)
   const [saving, setSaving] = useState(false)
+  const [builtins, setBuiltins] = useState<RegexPack[]>([])
+  const [builtinOpen, setBuiltinOpen] = useState(false)
   const dragIndex = useRef<number | null>(null)
   const fileRef = useRef<HTMLInputElement>(null)
 
@@ -105,6 +108,7 @@ export function RegexPacksPage() {
       setPacks(value.regex_packs ?? [])
       setSelected(value.regex_packs?.[0]?.id ?? null)
     }).catch((e) => { if (!controller.signal.aborted) toast('err', e.message) })
+    api.getBuiltinPacks(controller.signal).then((value) => { if (!controller.signal.aborted) setBuiltins(value) }).catch(() => {})
     api.listChannels(controller.signal).then((value) => { if (!controller.signal.aborted) setChannels(value) }).catch(() => {})
     api.listKeys(controller.signal).then((value) => { if (!controller.signal.aborted) setKeys(value) }).catch(() => {})
     return () => controller.abort()
@@ -186,6 +190,44 @@ export function RegexPacksPage() {
     change(next)
   }
 
+  /** 添加内置包；若同 id 已存在则覆盖为内置默认定义（保留原开关与渠道/模型/Key 范围），或可另存副本 */
+  const applyBuiltin = (preset: RegexPack, mode: 'add' | 'reset' | 'copy') => {
+    if (!packs) return
+    const clone: RegexPack = structuredClone(preset)
+    if (mode === 'copy') {
+      const copy: RegexPack = { ...clone, id: newId(), name: `${clone.name} 副本`, steps: clone.steps.map((s) => ({ ...s, id: newId() })) }
+      change([...packs, copy])
+      setSelected(copy.id)
+      setBuiltinOpen(false)
+      toast('ok', `已另存副本「${copy.name}」，点击「保存修改」生效`)
+      return
+    }
+    if (mode === 'reset') {
+      const next = packs.map((item) =>
+        item.id === clone.id
+          ? {
+              ...clone,
+              enabled: item.enabled,
+              channelIds: item.channelIds,
+              models: item.models,
+              formats: item.formats,
+              sources: item.sources,
+              keyIds: item.keyIds,
+            }
+          : item,
+      )
+      change(next)
+      setSelected(clone.id)
+      setBuiltinOpen(false)
+      toast('ok', `已将「${clone.name}」恢复为内置默认（保留原开关与生效范围），点击「保存修改」生效`)
+      return
+    }
+    change([...packs, clone])
+    setSelected(clone.id)
+    setBuiltinOpen(false)
+    toast('ok', `已添加内置包「${clone.name}」，点击「保存修改」生效`)
+  }
+
   if (!packs) {
     return (
       <div className="ah-fade-up">
@@ -218,6 +260,11 @@ export function RegexPacksPage() {
               <Button variant="ghost" size="sm" onClick={() => fileRef.current?.click()}>
                 导入
               </Button>
+              {builtins.length > 0 && (
+                <Button variant="soft" size="sm" onClick={() => setBuiltinOpen(true)}>
+                  内置
+                </Button>
+              )}
             </div>
             {!packs.length && <div className="ah-mini ah-faint ah-pk-side-empty">还没有正则包</div>}
             {packs.map((pack, index) => (
@@ -300,6 +347,43 @@ export function RegexPacksPage() {
           e.target.value = ''
         }}
       />
+      {builtinOpen && (
+        <Modal title="内置正则包预设" onClose={() => setBuiltinOpen(false)}>
+          <div className="ah-pk-builtins">
+            {builtins.map((preset) => {
+              const exists = packs.some((p) => p.id === preset.id)
+              return (
+                <div key={preset.id} className="ah-pk-builtin-card">
+                  <div className="ah-pk-builtin-head">
+                    <div className="ah-pk-builtin-name">{preset.name}</div>
+                    <span className="ah-mini ah-faint">
+                      {preset.steps.length} 步 · {preset.params.length} 参数
+                      {preset.uaWhitelist?.length ? ` · UA：${preset.uaWhitelist.join('、')}` : ''}
+                    </span>
+                  </div>
+                  {preset.description && <div className="ah-mini ah-muted ah-pk-builtin-desc">{preset.description}</div>}
+                  <div className="ah-pk-builtin-actions">
+                    {exists ? (
+                      <>
+                        <Button variant="soft" size="sm" onClick={() => applyBuiltin(preset, 'reset')}>
+                          恢复默认
+                        </Button>
+                        <Button variant="ghost" size="sm" onClick={() => applyBuiltin(preset, 'copy')}>
+                          另存副本
+                        </Button>
+                      </>
+                    ) : (
+                      <Button variant="primary" size="sm" onClick={() => applyBuiltin(preset, 'add')}>
+                        添加到列表
+                      </Button>
+                    )}
+                  </div>
+                </div>
+              )
+            })}
+          </div>
+        </Modal>
+      )}
     </div>
   )
 }

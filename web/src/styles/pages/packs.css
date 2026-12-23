@@ -267,6 +267,41 @@
   word-break: break-word;
 }
 
+/* 内置预设弹窗 */
+.ah-pk-builtins {
+  display: flex;
+  flex-direction: column;
+  gap: var(--sp-3);
+}
+.ah-pk-builtin-card {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 12px 14px;
+  border: 1px solid var(--border);
+  border-radius: var(--r-md);
+  background: var(--surface);
+}
+.ah-pk-builtin-head {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: var(--sp-2);
+  flex-wrap: wrap;
+}
+.ah-pk-builtin-name {
+  font-weight: 600;
+  color: var(--text);
+}
+.ah-pk-builtin-desc {
+  line-height: 1.6;
+}
+.ah-pk-builtin-actions {
+  display: flex;
+  align-items: center;
+  gap: var(--sp-2);
+}
+
 @media (max-width: 900px) {
   .ah-pk-layout {
     grid-template-columns: 1fr;

@@ -2,8 +2,9 @@ import Database from 'better-sqlite3'
 import { randomUUID } from 'node:crypto'
 import fs from 'node:fs'
 import { DATA_DIR, DB_PATH, DEFAULT_SETTINGS } from './config'
+import { getBuiltinRegexPacks } from './core/builtinRegexPacks'
 import { channelModelNames } from './core/channelModels'
-import type { Channel, ChannelRow, ChannelStatus, DiscordRuleGroup, ParamRule, RequestCompression, Settings } from './types'
+import type { Channel, ChannelRow, ChannelStatus, DiscordRuleGroup, ParamRule, RegexPack, RequestCompression, Settings } from './types'
 
 fs.mkdirSync(DATA_DIR, { recursive: true })
 
@@ -340,6 +341,27 @@ function decodeSetting(raw: string, fallback: unknown): unknown {
         db.prepare("UPDATE settings SET value = ? WHERE key = 'discord_rules'").run(encodeSetting(rules))
       }
       db.prepare("DELETE FROM settings WHERE key IN ('discord_guild_id', 'discord_role_ids')").run()
+    })()
+  }
+}
+
+// 内置正则包一次性注入（按 schema_migrations 版本记录，用户删除后重启不会再次强制插入）
+{
+  db.exec('CREATE TABLE IF NOT EXISTS schema_migrations (version TEXT PRIMARY KEY, completed_at INTEGER NOT NULL)')
+  const migration = 'builtin_regex_packs_cc_v1'
+  const done = db.prepare('SELECT 1 FROM schema_migrations WHERE version = ?').get(migration)
+  if (!done) {
+    db.transaction(() => {
+      const raw = db.prepare("SELECT value FROM settings WHERE key = 'regex_packs'").pluck().get() as string | undefined
+      const current = raw === undefined ? [] : decodeSetting(raw, []) as RegexPack[]
+      const existingIds = new Set(current.map((p) => p?.id))
+      const toAdd = getBuiltinRegexPacks().filter((p) => !existingIds.has(p.id))
+      if (toAdd.length) {
+        const merged = [...current, ...toAdd]
+        db.prepare("INSERT INTO settings(key, value) VALUES('regex_packs', ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value")
+          .run(encodeSetting(merged))
+      }
+      db.prepare('INSERT INTO schema_migrations (version, completed_at) VALUES (?, ?)').run(migration, Date.now())
     })()
   }
 }

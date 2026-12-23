@@ -220,6 +220,7 @@ export const api = {
   // ── 正则包试运行（包里的模板与脚本会在服务端真实执行）──
   testPack: (data: { pack: RegexPack; body: string; ua?: string; model?: string; entryFormat?: string; passthrough?: boolean }) =>
     req<PackTestResult>('/preprocess/pack-test', { method: 'POST', body: JSON.stringify(data) }),
+  getBuiltinPacks: (signal?: AbortSignal) => req<RegexPack[]>('/preprocess/builtin-packs', { signal }),
 
   // ── 代理池 ──
   poolStatus: (signal?: AbortSignal) => req<PoolStatus>('/pool/status', { signal }),
