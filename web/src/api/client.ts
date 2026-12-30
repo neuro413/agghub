@@ -148,6 +148,7 @@ export const api = {
   adjustUserQuota: (id: number, delta: number) => req<UserView>(`/users/${id}/quota`, { method: 'POST', body: JSON.stringify({ delta }) }),
   resetUserPassword: (id: number, password: string) => req<{ ok: boolean }>(`/users/${id}/password`, { method: 'POST', body: JSON.stringify({ password }) }),
   deleteUser: (id: number) => req<{ ok: boolean }>(`/users/${id}`, { method: 'DELETE' }),
+  clearUsers: () => req<{ ok: boolean; deleted: number }>('/users', { method: 'DELETE' }),
   listUserKeys: (id: number, signal?: AbortSignal) => req<ApiKeyView[]>(`/users/${id}/keys`, { signal }),
   listUserDiscordGuilds: (id: number, signal?: AbortSignal) => req<DiscordGuild[]>(`/users/${id}/discord-guilds`, { signal }),
 

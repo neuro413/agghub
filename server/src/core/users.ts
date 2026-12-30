@@ -210,6 +210,20 @@ export function deleteUser(id: number): boolean {
   })()
 }
 
+/** 删除全部门户用户及其自建 Key、会话、签到、每日用量和 Discord 服务器记录；管理端自建 Key 与请求日志保留 */
+export function deleteAllUsers(): number {
+  return db.transaction(() => {
+    // 先清理门户用户自建 Key 的每日用量，避免误伤管理端分发 Key（user_id IS NULL）
+    db.prepare("DELETE FROM usage_daily WHERE account_type = 'key' AND account_id IN (SELECT id FROM api_keys WHERE user_id IS NOT NULL)").run()
+    db.prepare('DELETE FROM api_keys WHERE user_id IS NOT NULL').run()
+    db.prepare("DELETE FROM usage_daily WHERE account_type = 'user'").run()
+    db.prepare('DELETE FROM user_sessions').run()
+    db.prepare('DELETE FROM user_checkins').run()
+    db.prepare('DELETE FROM user_discord_guilds').run()
+    return db.prepare('DELETE FROM users').run().changes
+  })()
+}
+
 const VIEW_COLUMNS = `id, username, status, quota, used_quota, request_count, register_ip, created_at, last_login_at, last_login_ip, groups,
   discord_id, discord_username, discord_guilds_at, password_hash != '' AS has_password,
   (SELECT COUNT(*) FROM api_keys WHERE api_keys.user_id = users.id) AS key_count`

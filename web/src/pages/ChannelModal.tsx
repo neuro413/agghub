@@ -92,6 +92,10 @@ interface FormState {
   always_retry: boolean
   fake_stream: boolean
   stream_tool_args: boolean
+  xml_tool_call: boolean
+  xml_tool_call_retry: boolean
+  xml_tool_call_retry_max: string
+  xml_tool_call_prompt: string
   proxy_pool: boolean
   proxy_pool_include: string
   proxy_pool_exclude: string
@@ -135,6 +139,16 @@ function singleRoleHint(f: FormState): string {
     : '系统提示保持原样，其余消息按原顺序打包为一条 user 消息（JSON 文本）'
 }
 
+function xmlToolCallHint(f: FormState): string {
+  if (!f.xml_tool_call) {
+    return '上游渠道不支持原生 tools / function calling 时开启：通过随机触发信号与纯 XML 参数标签注入工具协议，兼容 OpenAI / Anthropic / Responses 入口，且自动隔离 <think> 思考块与清洗历史工具消息'
+  }
+  if (f.xml_tool_call_retry) {
+    return '已开启解析失败自动重试：当模型输出触发信号后 XML 损坏、调用未知工具或强制工具调用未命中时，自动附纠错提示重发上游（最多重试指定次数）。开启重试后，携带工具的流式请求会先在服务端缓冲校验再按流式下发'
+  }
+  return '使用随机触发信号 + <invoke name="..."><parameter name="...">值</parameter></invoke> 纯 XML 协议（多行代码与引号免转义，按工具 Schema 自动还原类型，并兼容 <tool_call>/<args_json> 兜底）；无工具的普通请求仍按原方式直通'
+}
+
 function initForm(c: Channel | null): FormState {
   if (!c)
     return {
@@ -142,6 +156,7 @@ function initForm(c: Channel | null): FormState {
       ua_override: false, ua_value: '', strip_headers: false, single_role: false, single_role_mode: 'user', merge_system: false,
       exclude_last_user: false, multi_key: false, key_mode: 'poll', key_concurrency: '2', key_cooldown: '300', key_limit_threshold: '1', key_race_single: false,
       request_compression: '', always_retry: false, fake_stream: false, stream_tool_args: false,
+      xml_tool_call: false, xml_tool_call_retry: false, xml_tool_call_retry_max: '2', xml_tool_call_prompt: '',
       proxy_pool: false, proxy_pool_include: '', proxy_pool_exclude: '',
     }
   return {
@@ -175,6 +190,10 @@ function initForm(c: Channel | null): FormState {
     always_retry: !!c.always_retry,
     fake_stream: !!c.fake_stream,
     stream_tool_args: !!c.stream_tool_args,
+    xml_tool_call: !!c.xml_tool_call,
+    xml_tool_call_retry: !!c.xml_tool_call_retry,
+    xml_tool_call_retry_max: String(c.xml_tool_call_retry_max ?? 2),
+    xml_tool_call_prompt: c.xml_tool_call_prompt || '',
     proxy_pool: !!c.proxy_pool,
     proxy_pool_include: c.proxy_pool_include || '',
     proxy_pool_exclude: c.proxy_pool_exclude || '',
@@ -227,6 +246,10 @@ function buildPayload(f: FormState): Partial<Channel> {
     always_retry: f.always_retry,
     fake_stream: f.fake_stream,
     stream_tool_args: f.type === 'vertex' && f.stream_tool_args,
+    xml_tool_call: f.xml_tool_call,
+    xml_tool_call_retry: f.xml_tool_call && f.xml_tool_call_retry,
+    xml_tool_call_retry_max: Math.min(5, Math.max(1, Math.round(Number(f.xml_tool_call_retry_max) || 2))),
+    xml_tool_call_prompt: f.xml_tool_call_prompt.trim() || null,
     proxy_pool: f.proxy_pool,
     proxy_pool_include: f.proxy_pool_include.trim() || null,
     proxy_pool_exclude: f.proxy_pool_exclude.trim() || null,
@@ -822,6 +845,43 @@ export function ChannelModal({
           </div>
         </Field>
       )}
+
+      <Field label="XML 工具调用" hint={xmlToolCallHint(f)}>
+        <div className="ah-row">
+          <Toggle checked={f.xml_tool_call} onChange={(v) => set('xml_tool_call', v)} />
+          <span className="ah-mini ah-muted">{f.xml_tool_call ? '已启用纯 XML 文本模拟工具调用' : '使用上游原生工具调用'}</span>
+        </div>
+        {f.xml_tool_call && (
+          <>
+            <div className="ah-row" style={{ marginTop: 8 }}>
+              <Toggle checked={f.xml_tool_call_retry} onChange={(v) => set('xml_tool_call_retry', v)} />
+              <span className="ah-mini ah-muted">
+                {f.xml_tool_call_retry ? '解析失败时自动附纠错提示重试上游' : '解析失败自动重试（关闭时流式实时下发）'}
+              </span>
+            </div>
+            {f.xml_tool_call_retry && (
+              <div style={{ marginTop: 8 }}>
+                <Input
+                  type="number"
+                  min={1}
+                  max={5}
+                  aria-label="XML 工具调用解析失败最大重试次数"
+                  value={f.xml_tool_call_retry_max}
+                  onChange={(e) => set('xml_tool_call_retry_max', e.target.value)}
+                  placeholder="最大重试次数（1~5，默认 2）"
+                />
+              </div>
+            )}
+            <Textarea
+              value={f.xml_tool_call_prompt}
+              onChange={(e) => set('xml_tool_call_prompt', e.target.value)}
+              placeholder={'自定义提示词模板（可选，留空使用内置纯 XML 模板）\n支持占位符：{{TRIGGER}}、{{TOOLS}}、{{TOOL_CHOICE}}'}
+              rows={3}
+              style={{ marginTop: 8 }}
+            />
+          </>
+        )}
+      </Field>
 
       <PoolField
         enabled={f.proxy_pool}

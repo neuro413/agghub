@@ -5,6 +5,7 @@ data/*.db-journal
 data/*.db-wal
 data/*.db-shm
 data/backups/
+data/mihomo/
 *.log
 .DS_Store
 .env

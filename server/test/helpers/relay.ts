@@ -3,6 +3,7 @@ import { EventEmitter } from 'node:events'
 import { db, setSettings } from '../../src/db'
 import { DEFAULT_SETTINGS } from '../../src/config'
 import { handleRelay } from '../../src/core/relay'
+import { clearRejectedBetas } from '../../src/adapters/anthropic-beta'
 import { hydrateLogRow } from '../../src/stats/recorder'
 import * as anthropic from '../../src/convert/anthropic'
 import * as responses from '../../src/convert/responses'
@@ -29,6 +30,7 @@ export class FakeResponse extends EventEmitter {
 }
 
 export function reset() {
+  clearRejectedBetas()
   db.exec('DELETE FROM request_logs; DELETE FROM channels')
   setSettings({ ...DEFAULT_SETTINGS, request_timeout_ms: 1000, single_retry_times: 0, channel_retry_times: 2, request_max_duration_ms: 10_000 })
 }

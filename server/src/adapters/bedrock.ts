@@ -6,6 +6,7 @@ import type { Adaptor, UpstreamRequest } from './base'
 import { trimSlash } from './base'
 import { parseAwsCredentials, signAwsV4, type AwsCredentials } from './bedrock-auth'
 import { parseBedrockEventStream } from './bedrock-stream'
+import { normalizeBedrockAnthropicBeta } from './anthropic-beta'
 
 export const BEDROCK_ANTHROPIC_VERSION = 'bedrock-2023-05-31'
 export const DEFAULT_BEDROCK_REGION = 'us-east-1'
@@ -31,16 +32,11 @@ function requireCredentials(apiKey: string): AwsCredentials {
   return creds
 }
 
-/** 合并客户端 anthropic-beta 请求头到 Bedrock 请求体的 anthropic_beta 数组中 */
-function mergeAnthropicBeta(body: Record<string, any>, rawBeta: unknown): void {
-  if (!rawBeta) return
-  const fromHeader = String(rawBeta)
-    .split(',')
-    .map((s) => s.trim())
-    .filter(Boolean)
-  if (!fromHeader.length) return
-  const existing = Array.isArray(body.anthropic_beta) ? body.anthropic_beta.map((s: any) => String(s).trim()).filter(Boolean) : []
-  body.anthropic_beta = [...new Set([...existing, ...fromHeader])]
+/** 合并并规范化 Bedrock 请求体的 anthropic_beta 数组（映射等价名并过滤不支持项） */
+function applyAnthropicBeta(body: Record<string, any>, rawBeta?: unknown): void {
+  const normalized = normalizeBedrockAnthropicBeta(body.anthropic_beta, rawBeta)
+  if (normalized.length) body.anthropic_beta = normalized
+  else delete body.anthropic_beta
 }
 
 function buildBedrockRequest(channel: Channel, upstreamModel: string, stream: boolean, rawPayload: Record<string, any>): UpstreamRequest {
@@ -48,6 +44,7 @@ function buildBedrockRequest(channel: Channel, upstreamModel: string, stream: bo
   const region = resolveBedrockRegion(channel, creds)
   // Bedrock InvokeModel 不允许在 body 中携带 model 与 stream，且必须指定 anthropic_version
   const { model: _model, stream: _stream, ...rest } = rawPayload
+  if ('anthropic_beta' in rest) applyAnthropicBeta(rest)
   const payload = { ...rest, anthropic_version: BEDROCK_ANTHROPIC_VERSION }
   const headers: Record<string, string> = stream
     ? {
@@ -76,9 +73,7 @@ export const bedrockAdaptor: Adaptor = {
   buildPassthroughRequest(channel, rawBody, upstreamModel, stream, rawHeaders) {
     anth.stripGeminiThinking(rawBody)
     const body = { ...rawBody }
-    if (!channel.strip_headers && rawHeaders?.['anthropic-beta']) {
-      mergeAnthropicBeta(body, rawHeaders['anthropic-beta'])
-    }
+    applyAnthropicBeta(body, channel.strip_headers ? undefined : rawHeaders?.['anthropic-beta'])
     return buildBedrockRequest(channel, upstreamModel, stream, body)
   },
 

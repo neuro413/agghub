@@ -7,6 +7,7 @@ import { db, setSettings } from '../src/db'
 import { canonicalQueryString, canonicalUri, parseAwsCredentials, signAwsV4 } from '../src/adapters/bedrock-auth'
 import { crc32, encodeEventStreamFrame, parseBedrockEventStream } from '../src/adapters/bedrock-stream'
 import { BEDROCK_ANTHROPIC_VERSION } from '../src/adapters/bedrock'
+import { normalizeBedrockAnthropicBeta, parseBetaRejection } from '../src/adapters/anthropic-beta'
 import { handleRelay } from '../src/core/relay'
 import * as anthropicConv from '../src/convert/anthropic'
 import { channelsRouter } from '../src/routes/channels'
@@ -285,4 +286,159 @@ test('POST /channels/test：Bedrock 拉取模型列表与 403 最小权限自动
   } finally {
     server.close()
   }
+})
+
+test('Bedrock anthropic_beta 规范化：映射 advanced-tool-use 并剔除不支持的直连 beta', async () => {
+  assert.deepEqual(
+    normalizeBedrockAnthropicBeta(
+      ['advanced-tool-use-2025-11-20', 'prompt-caching-scope-2026-01-05'],
+      'interleaved-thinking-2025-05-14, oauth-2025-04-20, extended-cache-ttl-2025-04-11, advisor-tool-2026-03-01, tool-search-tool-2025-10-19',
+    ),
+    ['tool-search-tool-2025-10-19', 'interleaved-thinking-2025-05-14'],
+  )
+  assert.deepEqual(normalizeBedrockAnthropicBeta(undefined, 'oauth-2025-04-20, fast-mode-2026-02-01'), [])
+
+  // 端到端验证：header 与 body 中的不支持 beta 均被映射/剔除，且全过滤后不发空数组
+  createBedrockChannel({ region: 'us-east-1', mapping: { 'claude-opus-5-6': 'us.anthropic.claude-opus-5-6-v1:0' } })
+  const sentBodies: any[] = []
+  globalThis.fetch = (async (_url: any, init: any) => {
+    sentBodies.push(JSON.parse(String(init?.body || '{}')))
+    return jsonResponse(anthBody)
+  }) as typeof fetch
+
+  // 1) 包含 advanced-tool-use-2025-11-20 与不支持的 beta
+  const raw1 = { model: 'claude-opus-5-6', stream: false, messages: [{ role: 'user', content: 'hi' }], max_tokens: 64 }
+  const res1 = new FakeResponse()
+  await handleRelay({
+    entryFormat: 'anthropic',
+    stream: false,
+    ir: anthropicConv.parseRequest(raw1).ir,
+    rawBody: raw1,
+    rawHeaders: { 'anthropic-beta': 'advanced-tool-use-2025-11-20, extended-cache-ttl-2025-04-11, interleaved-thinking-2025-05-14' },
+    res: res1 as any,
+  })
+  assert.equal(res1.statusCode, 200)
+  assert.deepEqual(sentBodies[0].anthropic_beta, ['tool-search-tool-2025-10-19', 'interleaved-thinking-2025-05-14'])
+
+  // 2) 全是不支持的 beta（甚至直接写在 body.anthropic_beta 里），发送时应删除 anthropic_beta 字段
+  const raw2 = {
+    model: 'claude-opus-5-6',
+    stream: false,
+    messages: [{ role: 'user', content: 'hi' }],
+    max_tokens: 64,
+    anthropic_beta: ['prompt-caching-scope-2026-01-05', 'oauth-2025-04-20'],
+  }
+  const res2 = new FakeResponse()
+  await handleRelay({
+    entryFormat: 'anthropic',
+    stream: false,
+    ir: anthropicConv.parseRequest(raw2).ir,
+    rawBody: raw2,
+    rawHeaders: { 'anthropic-beta': 'advisor-tool-2026-03-01' },
+    res: res2 as any,
+  })
+  assert.equal(res2.statusCode, 200)
+  assert.equal('anthropic_beta' in sentBodies[1], false)
+})
+
+test('上游 400 拒绝 anthropic-beta 时自动精确剥离、重签 SigV4 并短期记忆避免重复报错', async () => {
+  assert.deepEqual(
+    parseBetaRejection(
+      400,
+      JSON.stringify({
+        message: 'Unexpected value(s) `advanced-tool-use-2025-11-20`, `effort-2025-11-24` for the `anthropic-beta` header. Please consult our documentation at platform.claude.com/docs or try again without the header.',
+      }),
+    ),
+    { mode: 'named', names: ['advanced-tool-use-2025-11-20', 'effort-2025-11-24'] },
+  )
+  assert.deepEqual(parseBetaRejection(400, JSON.stringify({ message: 'invalid beta flag' })), { mode: 'all' })
+  assert.equal(parseBetaRejection(500, 'invalid beta flag'), null)
+
+  createBedrockChannel({ region: 'us-east-1', mapping: { 'claude-opus-5-6': 'us.anthropic.claude-opus-5-6-v1:0' } })
+  const attempts: Array<{ body: any; sha256: string; actualSha256: string }> = []
+  globalThis.fetch = (async (_url: any, init: any) => {
+    const rawBody = String(init?.body || '{}')
+    const parsed = JSON.parse(rawBody)
+    const headers = init?.headers || {}
+    attempts.push({
+      body: parsed,
+      sha256: headers['x-amz-content-sha256'],
+      actualSha256: crypto.createHash('sha256').update(rawBody).digest('hex'),
+    })
+    if (Array.isArray(parsed.anthropic_beta) && parsed.anthropic_beta.includes('tool-search-tool-2025-10-19')) {
+      return jsonResponse(
+        {
+          message: 'Unexpected value(s) `tool-search-tool-2025-10-19` for the `anthropic-beta` header. Please consult our documentation at platform.claude.com/docs or try again without the header.',
+        },
+        400,
+      )
+    }
+    return jsonResponse(anthBody)
+  }) as typeof fetch
+
+  const sendReq = async () => {
+    const raw = { model: 'claude-opus-5-6', stream: false, messages: [{ role: 'user', content: 'hi' }], max_tokens: 64 }
+    const res = new FakeResponse()
+    await handleRelay({
+      entryFormat: 'anthropic',
+      stream: false,
+      ir: anthropicConv.parseRequest(raw).ir,
+      rawBody: raw,
+      rawHeaders: { 'anthropic-beta': 'advanced-tool-use-2025-11-20, interleaved-thinking-2025-05-14' },
+      res: res as any,
+    })
+    return res
+  }
+
+  // 第一次请求：首次带上映射后的 tool-search-tool-2025-10-19 遇 400，同尝试内精确剥离并重签 SigV4 后成功
+  const firstRes = await sendReq()
+  assert.equal(firstRes.statusCode, 200)
+  assert.equal(attempts.length, 2)
+  assert.deepEqual(attempts[0].body.anthropic_beta, ['tool-search-tool-2025-10-19', 'interleaved-thinking-2025-05-14'])
+  assert.deepEqual(attempts[1].body.anthropic_beta, ['interleaved-thinking-2025-05-14'])
+  // 重发后的 SigV4 payload hash 必须与新 body 严格一致
+  assert.equal(attempts[1].sha256, attempts[1].actualSha256)
+
+  // 第二次请求：命中渠道+模型记忆，直接跳过 tool-search-tool-2025-10-19，一次成功不再触发 400
+  const secondRes = await sendReq()
+  assert.equal(secondRes.statusCode, 200)
+  assert.equal(attempts.length, 3)
+  assert.deepEqual(attempts[2].body.anthropic_beta, ['interleaved-thinking-2025-05-14'])
+})
+
+test('Anthropic 渠道（如 Bedrock 反代/Mantle）收到 400 拒绝 anthropic-beta 请求头时自动剥离并重试', async () => {
+  channel('anthropic', 0, { 'claude-opus-5-6': 'claude-opus-5-6' }, 'sk-ant-test')
+  const sentHeaders: Array<string | undefined> = []
+  globalThis.fetch = (async (_url: any, init: any) => {
+    const beta = init?.headers?.['anthropic-beta']
+    sentHeaders.push(beta)
+    if (typeof beta === 'string' && beta.includes('advanced-tool-use-2025-11-20')) {
+      return jsonResponse(
+        {
+          type: 'error',
+          error: {
+            type: 'invalid_request_error',
+            message: 'Unexpected value(s) `advanced-tool-use-2025-11-20` for the `anthropic-beta` header. Please consult our documentation at platform.claude.com/docs or try again without the header.',
+          },
+        },
+        400,
+      )
+    }
+    return jsonResponse(anthBody)
+  }) as typeof fetch
+
+  const raw = { model: 'claude-opus-5-6', stream: false, messages: [{ role: 'user', content: 'hi' }], max_tokens: 64 }
+  const res = new FakeResponse()
+  await handleRelay({
+    entryFormat: 'anthropic',
+    stream: false,
+    ir: anthropicConv.parseRequest(raw).ir,
+    rawBody: raw,
+    rawHeaders: { 'anthropic-beta': 'advanced-tool-use-2025-11-20, interleaved-thinking-2025-05-14' },
+    res: res as any,
+  })
+  assert.equal(res.statusCode, 200)
+  assert.equal(sentHeaders.length, 2)
+  assert.equal(sentHeaders[0], 'advanced-tool-use-2025-11-20, interleaved-thinking-2025-05-14')
+  assert.equal(sentHeaders[1], 'interleaved-thinking-2025-05-14')
 })

@@ -8,7 +8,8 @@ import { localDay } from '../src/core/billing'
 import { resetAuthFailures } from '../src/core/caller'
 import { resetLimiter } from '../src/core/limiter'
 import { createGroup } from '../src/core/groups'
-import { getUserByName, setUserStatus } from '../src/core/users'
+import { getUserByName, setDiscordGuilds, setUserStatus } from '../src/core/users'
+import { createKey } from '../src/core/keys'
 import { channel, jsonResponse, oaiBody, reset } from './helpers/relay'
 
 const realFetch = globalThis.fetch
@@ -32,7 +33,7 @@ after(async () => {
 })
 beforeEach(() => {
   reset()
-  db.exec('DELETE FROM users; DELETE FROM user_sessions; DELETE FROM user_checkins; DELETE FROM api_keys; DELETE FROM usage_daily; DELETE FROM channel_groups; DELETE FROM announcements')
+  db.exec('DELETE FROM users; DELETE FROM user_sessions; DELETE FROM user_checkins; DELETE FROM user_discord_guilds; DELETE FROM api_keys; DELETE FROM usage_daily; DELETE FROM channel_groups; DELETE FROM announcements')
   resetAuthFailures()
   resetLimiter()
 })
@@ -304,4 +305,67 @@ test('/notices 关闭公告开关时 announcements 为空数组', async () => {
   const res = await call('/api/user/notices', { cookie })
   assert.equal(res.json.data.notice, '通知')
   assert.deepEqual(res.json.data.announcements, [])
+})
+
+test('管理端 DELETE /api/users 清除全部门户用户并保留管理端 Key 与请求日志', async () => {
+  setSettings({ portal_initial_quota: 1000, checkin_enabled: true, checkin_min_points: 50, checkin_max_points: 50 })
+  const alice = await signup('alice')
+  const bob = await signup('bob')
+  const aliceId = getUserByName('alice')!.id
+  const channelId = channel('openai')
+  createGroup({ name: 'public', is_public: true, channel_ids: [channelId], models: ['alias'] })
+
+  // 创建门户用户自建 Key、签到记录、Discord 服务器记录并触发一次调用（产生 usage_daily 与 request_logs）
+  const userKey = await call('/api/user/keys', { method: 'POST', cookie: alice, body: { name: '门户Key', group: 'public' } })
+  assert.equal(userKey.json.success, true)
+  const userKeyId: number = userKey.json.data.id
+  assert.equal((await call('/api/user/checkin', { method: 'POST', cookie: alice })).json.success, true)
+  setDiscordGuilds(aliceId, [{ id: 'g1', name: '测试服', icon: null, owner: true, member_count: 10 }])
+
+  const chatRes = await realFetch(base + '/v1/chat/completions', {
+    method: 'POST',
+    headers: { authorization: `Bearer ${userKey.json.data.full_key}`, 'content-type': 'application/json' },
+    body: JSON.stringify({ model: 'alias', max_tokens: 16, messages: [{ role: 'user', content: 'hi' }] }),
+  })
+  assert.equal(chatRes.status, 200)
+
+  // 管理端自建分发 Key 与其每日用量，清除全部用户时必须完整保留
+  const adminKey = createKey({ name: '管理端Key', groups: ['public'] })
+  db.prepare("INSERT INTO usage_daily (account_type, account_id, day, requests, points) VALUES ('key', ?, ?, 3, 99)")
+    .run(adminKey.id, localDay(Date.now()))
+
+  const lan = createApp('lan').listen(0)
+  await new Promise<void>((resolve) => lan.once('listening', resolve))
+  const adminBase = `http://127.0.0.1:${(lan.address() as { port: number }).port}`
+
+  try {
+    const cleared = await realFetch(`${adminBase}/api/users`, { method: 'DELETE' })
+    assert.equal(cleared.status, 200)
+    assert.deepEqual(await cleared.json(), { ok: true, deleted: 2 })
+
+    // 所有门户用户及其关联数据已清空
+    assert.equal(db.prepare('SELECT COUNT(*) FROM users').pluck().get(), 0)
+    assert.equal(db.prepare('SELECT COUNT(*) FROM user_sessions').pluck().get(), 0)
+    assert.equal(db.prepare('SELECT COUNT(*) FROM user_checkins').pluck().get(), 0)
+    assert.equal(db.prepare('SELECT COUNT(*) FROM user_discord_guilds').pluck().get(), 0)
+    assert.equal(db.prepare('SELECT COUNT(*) FROM api_keys WHERE user_id IS NOT NULL').pluck().get(), 0)
+    assert.equal(db.prepare("SELECT COUNT(*) FROM usage_daily WHERE account_type = 'user'").pluck().get(), 0)
+    assert.equal(db.prepare("SELECT COUNT(*) FROM usage_daily WHERE account_type = 'key' AND account_id = ?").pluck().get(userKeyId), 0)
+
+    // 原有会话失效
+    assert.equal((await call('/api/user/self', { cookie: alice })).status, 401)
+    assert.equal((await call('/api/user/self', { cookie: bob })).status, 401)
+
+    // 管理端 Key、其每日用量与请求日志均完整保留
+    assert.equal(db.prepare('SELECT COUNT(*) FROM api_keys WHERE id = ?').pluck().get(adminKey.id), 1)
+    assert.equal(db.prepare("SELECT points FROM usage_daily WHERE account_type = 'key' AND account_id = ?").pluck().get(adminKey.id), 99)
+    assert.equal(db.prepare('SELECT COUNT(*) FROM request_logs WHERE user_id = ?').pluck().get(aliceId), 1)
+
+    // 再次清空幂等返回 0
+    const clearedAgain = await realFetch(`${adminBase}/api/users`, { method: 'DELETE' })
+    assert.equal(clearedAgain.status, 200)
+    assert.deepEqual(await clearedAgain.json(), { ok: true, deleted: 0 })
+  } finally {
+    await new Promise<void>((resolve) => lan.close(() => resolve()))
+  }
 })

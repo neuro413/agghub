@@ -80,6 +80,10 @@ export interface ChannelRow {
   always_retry: number
   fake_stream: number
   stream_tool_args: number
+  xml_tool_call: number
+  xml_tool_call_retry: number
+  xml_tool_call_retry_max: number
+  xml_tool_call_prompt: string | null
   proxy_pool: number
   proxy_pool_include: string | null
   proxy_pool_exclude: string | null
@@ -136,6 +140,14 @@ export interface Channel {
   fake_stream: boolean
   /** 流式工具调用（仅 Vertex Gemini）：上游开启 streamFunctionCallArguments，工具参数边生成边回传，Anthropic 入口实时输出 tool_use 块 */
   stream_tool_args: boolean
+  /** XML 工具调用：通过提示词注入纯 XML 协议并解析文本回复，让不支持原生 tools 的上游支持工具调用 */
+  xml_tool_call: boolean
+  /** XML 工具调用解析失败自动重试：触发信号后 XML 损坏或强制调用未命中时附纠错提示重发上游（流式请求将自动缓冲后下发） */
+  xml_tool_call_retry: boolean
+  /** XML 工具调用解析失败最大重试次数（1~5，默认 2） */
+  xml_tool_call_retry_max: number
+  /** XML 工具调用自定义提示词模板（支持 {{TRIGGER}} / {{TOOLS}} / {{TOOL_CHOICE}}，留空使用内置模板） */
+  xml_tool_call_prompt: string | null
   /** 上游请求经内置 mihomo 代理池的节点发出（全局代理对该渠道不再生效） */
   proxy_pool: boolean
   /** 节点名包含关键词（逗号分隔，命中任一），null = 不限 */

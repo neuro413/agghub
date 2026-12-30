@@ -187,6 +187,8 @@ export function UsersPage({ initialQuery = '' }: { initialQuery?: string }) {
   const [refresh, setRefresh] = useState(0)
   const [groups, setGroups] = useState<ChannelGroupView[]>([])
   const [groupUser, setGroupUser] = useState<UserView | null>(null)
+  const [confirmClear, setConfirmClear] = useState(false)
+  const [clearing, setClearing] = useState(false)
 
   useEffect(() => {
     const timer = window.setTimeout(() => { setQ(qInput.trim()); setPage(1) }, 300)
@@ -252,9 +254,27 @@ export function UsersPage({ initialQuery = '' }: { initialQuery?: string }) {
     try {
       await api.deleteUser(u.id)
       toast('ok', '用户已删除')
+      if (openId === u.id) setOpenId(null)
       reload()
     } catch (e: any) {
       toast('err', e.message)
+    }
+  }
+
+  const clearAll = async () => {
+    setClearing(true)
+    try {
+      const r = await api.clearUsers()
+      toast('ok', r.deleted > 0 ? `已清除 ${r.deleted} 个用户` : '当前没有可清除的用户')
+      setConfirmClear(false)
+      setOpenId(null)
+      setGroupUser(null)
+      setPage(1)
+      reload()
+    } catch (e: any) {
+      toast('err', e.message)
+    } finally {
+      setClearing(false)
     }
   }
 
@@ -272,6 +292,15 @@ export function UsersPage({ initialQuery = '' }: { initialQuery?: string }) {
               <Input value={qInput} onChange={e => setQInput(e.target.value)} placeholder="搜索用户名 / Discord / 服务器" />
             </div>
             <IconButton title="刷新" onClick={reload}><IconRefresh size={16} /></IconButton>
+            <Button
+              variant="danger"
+              size="sm"
+              icon={<IconTrash size={16} />}
+              disabled={!data || (!q && data.total === 0)}
+              onClick={() => setConfirmClear(true)}
+            >
+              清除全部
+            </Button>
           </>
         }
       />
@@ -342,6 +371,25 @@ export function UsersPage({ initialQuery = '' }: { initialQuery?: string }) {
       </Card>
       <div className="ah-page-foot">余额可能因最后一次请求透支为负。用户可用的分组 = 公开分组 + 专属分组。</div>
       {groupUser && <UserGroupsModal user={groupUser} groups={groups} onClose={() => setGroupUser(null)} onSaved={patch} />}
+      {confirmClear && (
+        <Modal
+          title="清除全部用户"
+          onClose={() => { if (!clearing) setConfirmClear(false) }}
+          footer={
+            <>
+              <Button variant="ghost" disabled={clearing} onClick={() => setConfirmClear(false)}>取消</Button>
+              <Button variant="danger" loading={clearing} onClick={clearAll}>确认清除</Button>
+            </>
+          }
+        >
+          <div className="ah-field">
+            <div>确认清除全部门户用户{!q && data ? `（共 ${data.total} 个）` : ''}？</div>
+            <div className="ah-hint">
+              所有用户的自建 Key、登录会话、签到记录、每日用量与 Discord 服务器记录都会一并删除；管理端自建 Key 与调用日志保留。此操作不可撤销。
+            </div>
+          </div>
+        </Modal>
+      )}
     </div>
   )
 }

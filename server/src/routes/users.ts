@@ -4,7 +4,7 @@ import { keyView, listUserKeys } from '../core/keys'
 import { listGroups } from '../core/groups'
 import { deleteUserSessions } from '../core/sessions'
 import {
-  adjustUserQuota, deleteUser, getUserView, hashPassword, listDiscordGuilds, listUsers, passwordError, setUserGroups, setUserPassword, setUserStatus,
+  adjustUserQuota, deleteAllUsers, deleteUser, getUserView, hashPassword, listDiscordGuilds, listUsers, passwordError, setUserGroups, setUserPassword, setUserStatus,
   USER_DISABLED, USER_ENABLED,
 } from '../core/users'
 
@@ -61,6 +61,10 @@ usersRouter.post('/:id/password', wrap(async (req, res) => {
   deleteUserSessions(id)
   res.json({ ok: true })
 }))
+
+usersRouter.delete('/', (_req, res) => {
+  res.json({ ok: true, deleted: deleteAllUsers() })
+})
 
 usersRouter.delete('/:id', (req, res) => {
   const id = validId(req.params.id)

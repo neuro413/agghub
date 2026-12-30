@@ -221,6 +221,20 @@ function ChannelMeta({ c }: { c: Channel }) {
       </span>,
     )
   }
+  if (c.xml_tool_call) {
+    parts.push(
+      <span
+        key="xml"
+        title={
+          c.xml_tool_call_retry
+            ? `已启用 XML 工具调用 · 解析失败最多自动重试 ${c.xml_tool_call_retry_max} 次${c.xml_tool_call_prompt ? '\n已配置自定义提示词模板' : ''}`
+            : `已启用 XML 工具调用${c.xml_tool_call_prompt ? '\n已配置自定义提示词模板' : ''}`
+        }
+      >
+        {c.xml_tool_call_retry ? `XML 工具·重试 ${c.xml_tool_call_retry_max}` : 'XML 工具'}
+      </span>,
+    )
+  }
   if (c.proxy_pool) {
     parts.push(
       <span

@@ -62,6 +62,10 @@ interface ChannelInput {
   always_retry?: boolean
   fake_stream?: boolean
   stream_tool_args?: boolean
+  xml_tool_call?: boolean
+  xml_tool_call_retry?: boolean
+  xml_tool_call_retry_max?: number
+  xml_tool_call_prompt?: string | null
   proxy_pool?: boolean
   proxy_pool_include?: string | null
   proxy_pool_exclude?: string | null
@@ -73,6 +77,22 @@ function poolColumns(input: ChannelInput): { proxy_pool: number; proxy_pool_incl
     proxy_pool: input.proxy_pool ? 1 : 0,
     proxy_pool_include: input.proxy_pool_include?.trim() || null,
     proxy_pool_exclude: input.proxy_pool_exclude?.trim() || null,
+  }
+}
+
+/** XML 工具调用字段：重试次数限制在 1~5，自定义提示词 trim 后为空存 null */
+function xmlToolCallColumns(input: ChannelInput): {
+  xml_tool_call: number
+  xml_tool_call_retry: number
+  xml_tool_call_retry_max: number
+  xml_tool_call_prompt: string | null
+} {
+  const enabled = !!input.xml_tool_call
+  return {
+    xml_tool_call: enabled ? 1 : 0,
+    xml_tool_call_retry: enabled && input.xml_tool_call_retry ? 1 : 0,
+    xml_tool_call_retry_max: Math.min(5, Math.max(1, Math.round(Number(input.xml_tool_call_retry_max) || 2))),
+    xml_tool_call_prompt: input.xml_tool_call_prompt?.trim() || null,
   }
 }
 
@@ -204,8 +224,8 @@ channelsRouter.post('/', (req, res) => {
   const now = Date.now()
   const info = db
     .prepare(
-      `INSERT INTO channels (name, type, base_url, base_url_full, models_url, api_key, models, model_mapping, model_alias, priority, weight, status, region, timeout_ms, ua_override, ua_value, strip_headers, single_role, single_role_merge_system, single_role_exclude_last_user, key_mode, key_concurrency, key_cooldown_seconds, key_limit_threshold, key_race_single, request_compression, always_retry, fake_stream, stream_tool_args, proxy_pool, proxy_pool_include, proxy_pool_exclude, created_at, updated_at)
-       VALUES (@name, @type, @base_url, @base_url_full, @models_url, @api_key, @models, @model_mapping, @model_alias, @priority, @weight, @status, @region, @timeout_ms, @ua_override, @ua_value, @strip_headers, @single_role, @single_role_merge_system, @single_role_exclude_last_user, @key_mode, @key_concurrency, @key_cooldown_seconds, @key_limit_threshold, @key_race_single, @request_compression, @always_retry, @fake_stream, @stream_tool_args, @proxy_pool, @proxy_pool_include, @proxy_pool_exclude, @created_at, @updated_at)`,
+      `INSERT INTO channels (name, type, base_url, base_url_full, models_url, api_key, models, model_mapping, model_alias, priority, weight, status, region, timeout_ms, ua_override, ua_value, strip_headers, single_role, single_role_merge_system, single_role_exclude_last_user, key_mode, key_concurrency, key_cooldown_seconds, key_limit_threshold, key_race_single, request_compression, always_retry, fake_stream, stream_tool_args, xml_tool_call, xml_tool_call_retry, xml_tool_call_retry_max, xml_tool_call_prompt, proxy_pool, proxy_pool_include, proxy_pool_exclude, created_at, updated_at)
+       VALUES (@name, @type, @base_url, @base_url_full, @models_url, @api_key, @models, @model_mapping, @model_alias, @priority, @weight, @status, @region, @timeout_ms, @ua_override, @ua_value, @strip_headers, @single_role, @single_role_merge_system, @single_role_exclude_last_user, @key_mode, @key_concurrency, @key_cooldown_seconds, @key_limit_threshold, @key_race_single, @request_compression, @always_retry, @fake_stream, @stream_tool_args, @xml_tool_call, @xml_tool_call_retry, @xml_tool_call_retry_max, @xml_tool_call_prompt, @proxy_pool, @proxy_pool_include, @proxy_pool_exclude, @created_at, @updated_at)`,
     )
     .run({
       name: input.name!.trim(),
@@ -232,6 +252,7 @@ channelsRouter.post('/', (req, res) => {
       always_retry: input.always_retry ? 1 : 0,
       fake_stream: input.fake_stream ? 1 : 0,
       stream_tool_args: input.stream_tool_args ? 1 : 0,
+      ...xmlToolCallColumns(input),
       ...poolColumns(input),
       created_at: now,
       updated_at: now,
@@ -259,7 +280,9 @@ channelsRouter.put('/:id', (req, res) => {
        single_role=@single_role, single_role_merge_system=@single_role_merge_system, single_role_exclude_last_user=@single_role_exclude_last_user,
        key_mode=@key_mode, key_concurrency=@key_concurrency, key_cooldown_seconds=@key_cooldown_seconds,
        key_limit_threshold=@key_limit_threshold, key_race_single=@key_race_single,
-       request_compression=@request_compression, always_retry=@always_retry, fake_stream=@fake_stream, stream_tool_args=@stream_tool_args, ban_until=@ban_until,
+       request_compression=@request_compression, always_retry=@always_retry, fake_stream=@fake_stream, stream_tool_args=@stream_tool_args,
+       xml_tool_call=@xml_tool_call, xml_tool_call_retry=@xml_tool_call_retry, xml_tool_call_retry_max=@xml_tool_call_retry_max, xml_tool_call_prompt=@xml_tool_call_prompt,
+       ban_until=@ban_until,
        proxy_pool=@proxy_pool, proxy_pool_include=@proxy_pool_include, proxy_pool_exclude=@proxy_pool_exclude,
        updated_at=@updated_at
      WHERE id=@id`,
@@ -300,6 +323,7 @@ channelsRouter.put('/:id', (req, res) => {
     always_retry: input.always_retry !== undefined ? (input.always_retry ? 1 : 0) : existing.always_retry ? 1 : 0,
     fake_stream: input.fake_stream !== undefined ? (input.fake_stream ? 1 : 0) : existing.fake_stream ? 1 : 0,
     stream_tool_args: input.stream_tool_args !== undefined ? (input.stream_tool_args ? 1 : 0) : existing.stream_tool_args ? 1 : 0,
+    ...xmlToolCallColumns({ ...existing, ...input }),
     ban_until: statusChanged ? null : existing.ban_until,
     ...poolColumns({ ...existing, ...input }),
     updated_at: Date.now(),
@@ -390,7 +414,9 @@ function channelFromInput(input: ChannelInput): Channel {
     ua_override: !!input.ua_override, ua_value: input.ua_value?.trim() || null, strip_headers: !!input.strip_headers,
     single_role: null, single_role_merge_system: false, single_role_exclude_last_user: false,
     key_mode: null, key_concurrency: 2, key_cooldown_seconds: 300, key_limit_threshold: 1, key_race_single: false, ban_until: null,
-    request_compression: null, always_retry: false, fake_stream: false, stream_tool_args: false, ...poolFields(input), created_at: now, updated_at: now,
+    request_compression: null, always_retry: false, fake_stream: false, stream_tool_args: false,
+    xml_tool_call: false, xml_tool_call_retry: false, xml_tool_call_retry_max: 2, xml_tool_call_prompt: null,
+    ...poolFields(input), created_at: now, updated_at: now,
   }
 }
 

@@ -25,6 +25,10 @@ import { applyParamRulesToObject, matchParamRules } from './paramRules'
 import { applySingleRole } from './singleRole'
 import { matchesPseudoThinking, applyPseudoThinkingRequest, createPseudoThinkingTransform, splitIRResponse } from './pseudoThinking'
 import type { ChunkTransform, ThinkingInjectEntry } from './pseudoThinking'
+import {
+  applyXmlToolCallRequest, applyXmlToolCallResponse, buildXmlRetryMessages,
+  createXmlToolCallTransform, shouldApplyXmlToolCall, type XmlToolCallSession,
+} from './xmlToolCall'
 import * as thinkingStore from './thinkingStore'
 import { AttemptLifecycle, RequestLifecycle, RequestStopped, sleep } from './requestLifecycle'
 import { BoundedCapture } from './capture'
@@ -45,6 +49,7 @@ import { availableKeys, keyLabel, onKeyFailure, onKeySuccess, pickRaceKeys } fro
 import { createRequestCompressor, isCompressionRejection, markUnsupported } from './upstreamCompression'
 import type { CompressionInfo, RequestCompressor } from './upstreamCompression'
 import { FAKE_STREAM_PING_MS, fakeStreamEvents } from './fakeStream'
+import { applyRememberedBetaExclusions, parseBetaRejection, rememberRejectedBetas, stripRejectedBetas } from '../adapters/anthropic-beta'
 
 respConv.setReasoningStore({
   save: items => thinkingStore.saveReasoning(items, getSettings().reasoning_store_max),
@@ -101,6 +106,10 @@ interface AttemptState extends UpstreamContext {
   preprocessed?: boolean
   pseudo: boolean
   thinkingInject?: ThinkingInjectEntry[]
+  /** 渠道启用 XML 工具调用且本次请求涉及工具 */
+  xmlToolCall: boolean
+  /** XML 工具调用会话（请求改写时生成，供响应解析与失败重试复用） */
+  xmlToolSession?: XmlToolCallSession | null
   /** 命中的正则包的执行记录 */
   packTrace?: PackTrace[]
   /** 输出计量，usage 缺失时用于估算计费 */
@@ -117,7 +126,7 @@ interface AttemptState extends UpstreamContext {
   live: LiveAttempt
 }
 
-type Description = Pick<AttemptState, 'adaptor' | 'upstreamModel' | 'upstreamWire' | 'passthrough'>
+type Description = Pick<AttemptState, 'adaptor' | 'upstreamModel' | 'upstreamWire' | 'passthrough' | 'xmlToolCall'>
 
 interface Outcome {
   status: 'success' | 'error'
@@ -203,7 +212,9 @@ export function applyUserAgent(headers: Record<string, string>, channel: Channel
   else if (!channel.strip_headers && rawHeaders?.['user-agent']) headers['user-agent'] = String(rawHeaders['user-agent'])
 }
 
-async function prepareRequest(ctx: RelayContext, state: AttemptState, settings: Settings, caller: Caller, proxyUrl: string | undefined): Promise<UpstreamRequest> {
+async function prepareRequest(
+  ctx: RelayContext, state: AttemptState, settings: Settings, caller: Caller, proxyUrl: string | undefined, retryMessages?: any[],
+): Promise<UpstreamRequest> {
   const { channel, adaptor, upstreamModel, upstreamWire, lifecycle } = state
   if (adaptor.prepareChannel) {
     // Vertex 换 token 与正式请求走同一出口（代理池节点或全局代理）
@@ -219,7 +230,7 @@ async function prepareRequest(ctx: RelayContext, state: AttemptState, settings: 
   const packs = settings.regex_packs.some(pack => pack.enabled)
   const images = !state.passthrough && upstreamWire === 'gemini'
   // 仅当本次尝试可能原地修改请求体时才深拷贝（anthropic/responses 直通适配器内部会清理字段）
-  const mayMutate = preprocess || packs || images || (state.passthrough && (ctx.entryFormat === 'anthropic' || ctx.entryFormat === 'responses'))
+  const mayMutate = preprocess || packs || images || state.xmlToolCall || (state.passthrough && (ctx.entryFormat === 'anthropic' || ctx.entryFormat === 'responses'))
   const body = mayMutate ? structuredClone(source) : source
   let changed = false
   if (state.pseudo) {
@@ -239,6 +250,12 @@ async function prepareRequest(ctx: RelayContext, state: AttemptState, settings: 
       if (traces.some(t => t.steps.some(step => step.status === 'changed'))) changed = true
     }
     lifecycle.touch()
+  }
+  // XML 工具调用放在 preprocess（含工具过滤）和正则包之后，确保只注入过滤后的工具定义
+  if (state.xmlToolCall) {
+    const session = applyXmlToolCallRequest(body, channel, state.xmlToolSession ?? undefined, retryMessages)
+    state.xmlToolSession = session
+    if (session) changed = true
   }
   if (images && await resolveImageUrls(body, settings, lifecycle.signal, { restrictPrivate: caller.surface === 'public' })) changed = true
   const upstreamStream = ctx.stream && !state.fakeStream
@@ -346,21 +363,25 @@ export async function handleRelay(ctx: RelayContext): Promise<void> {
     }, settings, requestId)
   }
 
-  const newState = (channel: Channel, description: Description, key: string, race: number): AttemptState => ({
-    ...description, requestedModel: model, key, keyLabel: keyLabel(channel, key),
-    channel: channel.key_mode ? { ...channel, api_key: key } : channel,
-    lifecycle: new AttemptLifecycle(lifecycle.signal, channel.timeout_ms || settings.request_timeout_ms),
-    usage: emptyUsage(),
-    upstream: new BoundedCapture(settings.store_response_body, settings.log_response_max_bytes),
-    response: new BoundedCapture(settings.store_response_body, settings.log_response_max_bytes),
-    pseudo: description.passthrough && matchesPseudoThinking(ctx.entryFormat, description.upstreamWire, channel.id, model, settings),
-    meter: new OutputMeter(),
-    fakeStream: ctx.stream && channel.fake_stream,
-    live: live.attempt({
-      channel: channel.name, keyLabel: keyLabel(channel, key), upstreamModel: description.upstreamModel, upstreamWire: description.upstreamWire,
-      mode: !ctx.stream ? 'nonstream' : channel.fake_stream ? 'fake' : 'stream', race,
-    }),
-  })
+  const newState = (channel: Channel, description: Description, key: string, race: number): AttemptState => {
+    // 开启 XML 工具调用失败自动重试时，流式请求自动走假流式缓冲，以便解析失败时能静默重发上游
+    const fakeStream = ctx.stream && (channel.fake_stream || (description.xmlToolCall && channel.xml_tool_call_retry))
+    return {
+      ...description, requestedModel: model, key, keyLabel: keyLabel(channel, key),
+      channel: channel.key_mode ? { ...channel, api_key: key } : channel,
+      lifecycle: new AttemptLifecycle(lifecycle.signal, channel.timeout_ms || settings.request_timeout_ms),
+      usage: emptyUsage(),
+      upstream: new BoundedCapture(settings.store_response_body, settings.log_response_max_bytes),
+      response: new BoundedCapture(settings.store_response_body, settings.log_response_max_bytes),
+      pseudo: description.passthrough && matchesPseudoThinking(ctx.entryFormat, description.upstreamWire, channel.id, model, settings),
+      meter: new OutputMeter(),
+      fakeStream,
+      live: live.attempt({
+        channel: channel.name, keyLabel: keyLabel(channel, key), upstreamModel: description.upstreamModel, upstreamWire: description.upstreamWire,
+        mode: !ctx.stream ? 'nonstream' : fakeStream ? 'fake' : 'stream', race,
+      }),
+    }
+  }
 
   try {
     // 准入中间件按精确路径挂载；任何绕过它到达这里的 Key 调用一律拒绝
@@ -392,7 +413,8 @@ export async function handleRelay(ctx: RelayContext): Promise<void> {
       const adaptor = getAdaptor(channel.type)
       const upstreamModel = resolveUpstreamModel(channel, model)
       const upstreamWire = adaptor.resolveWireFormat?.(upstreamModel) ?? adaptor.wireFormat
-      return [channel.id, { adaptor, upstreamModel, upstreamWire, passthrough: !!adaptor.buildPassthroughRequest && upstreamWire === ctx.entryFormat }]
+      const xmlToolCall = shouldApplyXmlToolCall(channel, ctx.ir)
+      return [channel.id, { adaptor, upstreamModel, upstreamWire, passthrough: !xmlToolCall && !!adaptor.buildPassthroughRequest && upstreamWire === ctx.entryFormat, xmlToolCall }]
     }))
     const candidates = modelCandidates.filter(channel => !blocker || descriptions.get(channel.id)!.passthrough)
     if (!candidates.length) throw new LocalRequestError(blocker || '没有兼容请求能力的渠道')
@@ -551,83 +573,120 @@ async function runAttempt(
     // 池里没有可用节点：本次尝试失败，按原逻辑换渠道（不回退直连）
     if (channel.proxy_pool && !takeNode()) throw new CandidateError(noNodeMessage())
     const nodeRetries = channel.proxy_pool ? getPoolSettings().node_retry_times : 0
-    // 压缩放在参数规则、单 role、UA 覆盖都执行完之后
-    const request = await prepareRequest(ctx, state, settings, caller, pool.lease ? pool.lease.url : settings.proxy_url || undefined)
-    const encoded = await compressor.encode(state.channel, request.body, settings)
-    const compression = state.compression = encoded.info
-    attempt.touch()
-    const send = (body: string | Buffer, encoding: string | null) => {
-      let headers = encoding ? { ...request.headers, 'content-encoding': encoding } : request.headers
-      if (state.adaptor.signRequest) headers = state.adaptor.signRequest(state.channel, request.url, headers, body)
-      const options: any = { method: 'POST', headers, body, signal: attempt.signal }
-      if (pool.lease) options.dispatcher = pool.lease.dispatcher
-      else if (settings.proxy_url) options.dispatcher = getProxyAgent(settings.proxy_url)
-      return fetch(request.url, options)
-    }
-    state.sent = true
-    // 节点网络错误 / 上游 429、403：节点冷却并换下一个节点重发，不消耗同渠道重试次数
-    for (let n = 0; ; n++) {
-      try {
-        response = await send(encoded.body, encoded.encoding)
-      } catch (error) {
-        const current = pool.lease
-        if (!current || attempt.signal.aborted) throw error
-        current.fail('network', { message: error instanceof Error ? error.message : String(error) })
-        if (n >= nodeRetries || !takeNode()) throw error
-        attempt.touch()
-        continue
+    const executeUpstream = async (retryMessages?: any[]): Promise<globalThis.Response> => {
+      // 压缩放在参数规则、单 role、UA 覆盖都执行完之后
+      let request = await prepareRequest(ctx, state, settings, caller, pool.lease ? pool.lease.url : settings.proxy_url || undefined, retryMessages)
+      // Anthropic 线协议渠道：提前剔除该渠道 + 上游模型已记忆拒绝的 beta，避免重复触发 400
+      if (state.upstreamWire === 'anthropic') {
+        request = applyRememberedBetaExclusions(state.channel.id, state.upstreamModel, request)
       }
-      const current = pool.lease
-      if (current && (response.status === 429 || response.status === 403)) {
-        current.fail('limit', { status: response.status, retryAfterMs: parseRetryAfter(response.headers.get('retry-after')) })
-        if (n < nodeRetries && takeNode()) {
-          await response.body?.cancel().catch(() => {})
+      const encoded = await compressor.encode(state.channel, request.body, settings)
+      const compression = state.compression = encoded.info
+      attempt.touch()
+      const send = (body: string | Buffer, encoding: string | null, baseHeaders = request.headers) => {
+        let headers = encoding ? { ...baseHeaders, 'content-encoding': encoding } : { ...baseHeaders }
+        if (state.adaptor.signRequest) headers = state.adaptor.signRequest(state.channel, request.url, headers, body)
+        const options: any = { method: 'POST', headers, body, signal: attempt.signal }
+        if (pool.lease) options.dispatcher = pool.lease.dispatcher
+        else if (settings.proxy_url) options.dispatcher = getProxyAgent(settings.proxy_url)
+        return fetch(request.url, options)
+      }
+      state.sent = true
+      let res!: globalThis.Response
+      // 节点网络错误 / 上游 429、403：节点冷却并换下一个节点重发，不消耗同渠道重试次数
+      for (let n = 0; ; n++) {
+        try {
+          res = await send(encoded.body, encoded.encoding)
+        } catch (error) {
+          const current = pool.lease
+          if (!current || attempt.signal.aborted) throw error
+          current.fail('network', { message: error instanceof Error ? error.message : String(error) })
+          if (n >= nodeRetries || !takeNode()) throw error
           attempt.touch()
           continue
         }
-      } else current?.success()
-      break
-    }
-    let errorText: string | undefined
-    let errorTruncated = false
-    if (!response.ok && encoded.algorithm) {
-      // 先读错误体但不写入上游原始回复：若触发回退，这段错误只进压缩备注
-      errorText = await readBodyText(response.body, {
-        signal: attempt.signal, maxBytes: 64 * 1024, truncate: true,
-        onTruncate: () => { errorTruncated = true }, onBytes: () => attempt.touch(),
-      })
-      if (isCompressionRejection(response.status, errorText, settings)) {
-        compression.note = errorText.slice(0, 300)
-        if (settings.upstream_compression_fallback) {
-          // 同一次尝试内明文重发，不占用重试次数
-          compression.status = 'fallback_failed'
-          compression.sent_bytes += compression.raw_bytes
-          response = await send(request.body, null)
-          errorText = undefined
-          if (response.ok) {
-            markUnsupported(state.channel.id, encoded.algorithm, settings)
-            compression.status = 'fallback_ok'
+        const current = pool.lease
+        if (current && (res.status === 429 || res.status === 403)) {
+          current.fail('limit', { status: res.status, retryAfterMs: parseRetryAfter(res.headers.get('retry-after')) })
+          if (n < nodeRetries && takeNode()) {
+            await res.body?.cancel().catch(() => {})
+            attempt.touch()
+            continue
           }
-        } else compression.status = 'rejected'
+        } else current?.success()
+        break
       }
-    }
-    if (!response.ok) {
-      let text = errorText
-      if (text === undefined) {
-        text = await readBodyText(response.body, {
+      response = res
+      let errorText: string | undefined
+      let errorTruncated = false
+      let compressionFallbackUsed = false
+      if (!res.ok && encoded.algorithm) {
+        // 先读错误体但不写入上游原始回复：若触发回退，这段错误只进压缩备注
+        errorText = await readBodyText(res.body, {
           signal: attempt.signal, maxBytes: 64 * 1024, truncate: true,
-          onTruncate: () => { state.upstream.truncated = settings.store_response_body },
-          onBytes: bytes => { attempt.touch(); state.upstream.append(bytes) },
+          onTruncate: () => { errorTruncated = true }, onBytes: () => attempt.touch(),
         })
-      } else {
-        state.upstream.append(text)
-        if (errorTruncated) state.upstream.truncated = settings.store_response_body
+        if (isCompressionRejection(res.status, errorText, settings)) {
+          compression.note = errorText.slice(0, 300)
+          if (settings.upstream_compression_fallback) {
+            // 同一次尝试内明文重发，不占用重试次数
+            compressionFallbackUsed = true
+            compression.status = 'fallback_failed'
+            compression.sent_bytes += compression.raw_bytes
+            res = await send(request.body, null)
+            response = res
+            errorText = undefined
+            errorTruncated = false
+            if (res.ok) {
+              markUnsupported(state.channel.id, encoded.algorithm, settings)
+              compression.status = 'fallback_ok'
+            }
+          } else compression.status = 'rejected'
+        }
       }
-      throw new UpstreamError(response.status, text, parseRetryAfter(response.headers.get('retry-after')))
+      // Anthropic 线协议渠道遇到上游 400 拒绝 anthropic-beta / anthropic_beta：剔除被拒 beta 后同尝试内重签重发一次
+      if (!res.ok && res.status === 400 && state.upstreamWire === 'anthropic') {
+        if (errorText === undefined) {
+          errorText = await readBodyText(res.body, {
+            signal: attempt.signal, maxBytes: 64 * 1024, truncate: true,
+            onTruncate: () => { errorTruncated = true }, onBytes: () => attempt.touch(),
+          })
+        }
+        const rejection = parseBetaRejection(res.status, errorText)
+        const stripped = rejection ? stripRejectedBetas(request, rejection) : null
+        if (stripped) {
+          if (rejection!.mode === 'named') {
+            rememberRejectedBetas(state.channel.id, state.upstreamModel, rejection!.names)
+          }
+          const retryEncoded = encoded.algorithm && !compressionFallbackUsed
+            ? await compressor.encode(state.channel, stripped.body, settings)
+            : null
+          res = await send(retryEncoded?.body ?? stripped.body, retryEncoded?.encoding ?? null, stripped.headers)
+          response = res
+          errorText = undefined
+          errorTruncated = false
+        }
+      }
+      if (!res.ok) {
+        let text = errorText
+        if (text === undefined) {
+          text = await readBodyText(res.body, {
+            signal: attempt.signal, maxBytes: 64 * 1024, truncate: true,
+            onTruncate: () => { state.upstream.truncated = settings.store_response_body },
+            onBytes: bytes => { attempt.touch(); state.upstream.append(bytes) },
+          })
+        } else {
+          state.upstream.append(text)
+          if (errorTruncated) state.upstream.truncated = settings.store_response_body
+        }
+        throw new UpstreamError(res.status, text, parseRetryAfter(res.headers.get('retry-after')))
+      }
+      return res
     }
+    const firstResponse = await executeUpstream()
     return ctx.stream && !state.fakeStream
-      ? await pipeResponse(ctx, state, response, settings, requestSignal, caller, keepAlive)
-      : await sendResponse(ctx, state, response, settings, requestSignal, keepAlive)
+      ? await pipeResponse(ctx, state, firstResponse, settings, requestSignal, caller, keepAlive)
+      : await sendResponse(ctx, state, firstResponse, settings, requestSignal, keepAlive, executeUpstream)
   } catch (caught) {
     // 流式中途断开等网络错误也记到节点上（同一租约只记一次）
     if (pool.lease && !attempt.signal.aborted && errorKind(caught) === 'network') {
@@ -648,50 +707,80 @@ async function runAttempt(
  * 上游通常已经计费，不再重试也不换渠道；usage 在判定之前先行解析，保证失败也能按实际用量结算。
  */
 async function sendResponse(
-  ctx: RelayContext, state: AttemptState, response: globalThis.Response, settings: Settings, requestSignal: AbortSignal, keepAlive?: StreamKeepAlive,
+  ctx: RelayContext, state: AttemptState, initialResponse: globalThis.Response, settings: Settings, requestSignal: AbortSignal, keepAlive?: StreamKeepAlive,
+  retryUpstream?: (retryMessages: any[]) => Promise<globalThis.Response>,
 ): Promise<Outcome> {
-  let overflow = false
-  let raw: string
-  try {
-    raw = await readBodyText(response.body, {
-      signal: state.lifecycle.signal, maxBytes: settings.stream_buffer_max_bytes,
-      onTruncate: () => { overflow = true; state.upstream.truncated = settings.store_response_body },
-      onBytes: bytes => { state.lifecycle.touch(); state.upstream.append(bytes) },
-    })
-  } catch (error) {
-    if (overflow && !state.lifecycle.signal.aborted) throw new UpstreamResponseError(`上游响应体超过 ${settings.stream_buffer_max_bytes} 字节限制`)
-    throw error
-  }
-  state.lifecycle.signal.throwIfAborted()
-  let json: any
-  try { json = JSON.parse(raw) } catch { throw new UpstreamResponseError('上游响应不是合法 JSON') }
-  state.live.body(json)
-  // 先计量：即便后面判定空回复或转换失败，上游费用也已经产生
-  state.usage = rawWireUsage(state.upstreamWire, json)
-  if (state.upstreamWire === 'responses') logResponsesBody(state.upstream, json)
+  let response = initialResponse
+  let xmlRetriesLeft = state.xmlToolSession?.allowCall && state.channel.xml_tool_call_retry && retryUpstream
+    ? state.channel.xml_tool_call_retry_max
+    : 0
+  const xmlRetryHistory: any[] = []
   let output: any
-  if (state.passthrough && !state.pseudo) {
-    if (isEmptyPassthroughBody(ctx.entryFormat, json)) throw new UpstreamResponseError('上游返回空回复')
-    // 直通 JSON 不逐字段解析，usage 缺失时按整段文本保守估算；空回复的外壳不算输出
-    state.meter.append(raw)
-    json.model = state.requestedModel
-    state.usage = maxUsage(state.usage, passthroughUsage(ctx.entryFormat, json))
-    output = json
-  } else {
+
+  for (;;) {
+    let overflow = false
+    let raw: string
+    try {
+      raw = await readBodyText(response.body, {
+        signal: state.lifecycle.signal, maxBytes: settings.stream_buffer_max_bytes,
+        onTruncate: () => { overflow = true; state.upstream.truncated = settings.store_response_body },
+        onBytes: bytes => { state.lifecycle.touch(); state.upstream.append(bytes) },
+      })
+    } catch (error) {
+      if (overflow && !state.lifecycle.signal.aborted) throw new UpstreamResponseError(`上游响应体超过 ${settings.stream_buffer_max_bytes} 字节限制`)
+      throw error
+    }
+    state.lifecycle.signal.throwIfAborted()
+    let json: any
+    try { json = JSON.parse(raw) } catch { throw new UpstreamResponseError('上游响应不是合法 JSON') }
+    state.live.body(json)
+    // 先计量：即便后面判定空回复或转换失败，上游费用也已经产生；XML 纠错重试时累加多轮消耗
+    const turnWireUsage = rawWireUsage(state.upstreamWire, json)
+    if (state.upstreamWire === 'responses') logResponsesBody(state.upstream, json)
+    if (state.passthrough && !state.pseudo) {
+      state.usage = sumUsage(state.usage, maxUsage(turnWireUsage, passthroughUsage(ctx.entryFormat, json)))
+      if (isEmptyPassthroughBody(ctx.entryFormat, json)) throw new UpstreamResponseError('上游返回空回复')
+      // 直通 JSON 不逐字段解析，usage 缺失时按整段文本保守估算；空回复的外壳不算输出
+      state.meter.append(raw)
+      json.model = state.requestedModel
+      output = json
+      break
+    }
     let ir: any
+    let xmlRetryReason: string | null = null
+    let xmlRawText = ''
     try {
       ir = state.adaptor.parseResponse(json, state)
       if (state.pseudo) ir = splitIRResponse(ir, settings, text => thinkingStore.save(text, settings.pseudo_thinking_store_max))
+      if (state.xmlToolSession) {
+        const applied = applyXmlToolCallResponse(ir, state.xmlToolSession)
+        ir = applied.ir
+        xmlRetryReason = applied.retryReason
+        xmlRawText = applied.rawText
+      }
     } catch (error) {
+      state.usage = sumUsage(state.usage, turnWireUsage)
       if (error instanceof UpstreamError || error instanceof CandidateError || error instanceof LocalRequestError) throw error
       throw new UpstreamResponseError(error instanceof Error ? error.message : '上游响应转换失败')
+    }
+    state.usage = sumUsage(state.usage, maxUsage(turnWireUsage, ir.usage || emptyUsage()))
+    if (xmlRetryReason && xmlRetriesLeft > 0 && retryUpstream && state.xmlToolSession) {
+      xmlRetriesLeft--
+      xmlRetryHistory.push(...buildXmlRetryMessages(xmlRawText, xmlRetryReason, state.xmlToolSession))
+      try {
+        response = await retryUpstream(xmlRetryHistory)
+        continue
+      } catch {
+        // 纠错重试请求本身失败时不再中断，优雅降级返回上一轮回复
+      }
     }
     if (isEmptyIRResponse(ir)) throw new UpstreamResponseError('上游返回空回复')
     for (const choice of ir.choices || []) meterIR(state.meter, choice.message)
     ir.model = state.requestedModel
-    state.usage = maxUsage(state.usage, ir.usage || emptyUsage())
     output = entryBuildResponse(ctx.entryFormat, ir, ctx.ir)
+    break
   }
+
   const text = JSON.stringify(output)
   state.response.append(text)
   state.lifecycle.signal.throwIfAborted()
@@ -710,9 +799,12 @@ async function pipeResponse(ctx: RelayContext, state: AttemptState, response: gl
   if (!response.body) throw new UpstreamError(502, 'no response body from upstream')
   const passthrough = state.passthrough && !state.pseudo
   const decoder = passthrough ? null : state.adaptor.createStreamDecoder(state)
-  const encoder = entryEncoder(ctx.entryFormat, ctx.ir, state.channel.stream_tool_args)
+  const encoder = entryEncoder(ctx.entryFormat, ctx.ir, state.channel.stream_tool_args && !state.xmlToolCall)
   const transform: ChunkTransform | undefined = state.pseudo
-    ? createPseudoThinkingTransform(settings, text => thinkingStore.save(text, settings.pseudo_thinking_store_max)) : undefined
+    ? createPseudoThinkingTransform(settings, text => thinkingStore.save(text, settings.pseudo_thinking_store_max))
+    : state.xmlToolSession?.allowCall
+      ? createXmlToolCallTransform(state.xmlToolSession)
+      : undefined
   const observer = new StreamState(state.upstreamWire)
   const write = createStreamWriter(ctx.res, requestSignal, state.lifecycle, keepAlive)
   const upstreamLog = state.upstreamWire === 'responses' ? new ResponsesSseLog(state.upstream) : state.upstream
@@ -782,7 +874,11 @@ async function pipeResponse(ctx: RelayContext, state: AttemptState, response: gl
       if (observer.closed) break
     }
     observer.assertComplete()
-    if (decoder) for (const chunk of decoder.flush()) await emitChunk(chunk)
+    if (decoder) {
+      for (const rawChunk of decoder.flush()) {
+        for (const chunk of transform ? transform.transform(rawChunk) : [rawChunk]) await emitChunk(chunk)
+      }
+    }
     if (transform) for (const chunk of transform.flush()) await emitChunk(chunk)
     if (!opened) await open()
     if (!passthrough) await emit(encoder.finalize())

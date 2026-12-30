@@ -243,6 +243,10 @@ addMissingColumns('channels', [
   ['always_retry', 'INTEGER NOT NULL DEFAULT 0'],
   ['fake_stream', 'INTEGER NOT NULL DEFAULT 0'],
   ['stream_tool_args', 'INTEGER NOT NULL DEFAULT 0'],
+  ['xml_tool_call', 'INTEGER NOT NULL DEFAULT 0'],
+  ['xml_tool_call_retry', 'INTEGER NOT NULL DEFAULT 0'],
+  ['xml_tool_call_retry_max', 'INTEGER NOT NULL DEFAULT 2'],
+  ['xml_tool_call_prompt', 'TEXT'],
   ['proxy_pool', 'INTEGER NOT NULL DEFAULT 0'],
   ['proxy_pool_include', 'TEXT'],
   ['proxy_pool_exclude', 'TEXT'],
@@ -348,18 +352,92 @@ function decodeSetting(raw: string, fallback: unknown): unknown {
 // 内置正则包一次性注入（按 schema_migrations 版本记录，用户删除后重启不会再次强制插入）
 {
   db.exec('CREATE TABLE IF NOT EXISTS schema_migrations (version TEXT PRIMARY KEY, completed_at INTEGER NOT NULL)')
-  const migration = 'builtin_regex_packs_cc_v1'
+  const builtinMigrations: [string, string[]][] = [
+    ['builtin_regex_packs_cc_v1', ['builtin-cc-slim', 'builtin-cc-workflow-strip']],
+    ['builtin_regex_packs_cc_compact_v1', ['builtin-cc-compact-opt']],
+  ]
+  for (const [migration, packIds] of builtinMigrations) {
+    const done = db.prepare('SELECT 1 FROM schema_migrations WHERE version = ?').get(migration)
+    if (!done) {
+      db.transaction(() => {
+        const raw = db.prepare("SELECT value FROM settings WHERE key = 'regex_packs'").pluck().get() as string | undefined
+        const current = raw === undefined ? [] : decodeSetting(raw, []) as RegexPack[]
+        const existingIds = new Set(current.map((p) => p?.id))
+        const allowed = new Set(packIds)
+        const toAdd = getBuiltinRegexPacks().filter((p) => allowed.has(p.id) && !existingIds.has(p.id))
+        if (toAdd.length) {
+          const merged = [...current, ...toAdd]
+          db.prepare("INSERT INTO settings(key, value) VALUES('regex_packs', ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value")
+            .run(encodeSetting(merged))
+        }
+        db.prepare('INSERT INTO schema_migrations (version, completed_at) VALUES (?, ?)').run(migration, Date.now())
+      })()
+    }
+  }
+}
+
+// 内置正则包修复：早期内置包把对话中途的 # Environment update 等 system 消息也并进了开头 system，
+// 导致 cwd 一变整段提示词缓存失效。这里只把仍等于旧版默认脚本的内置步骤替换为新版；用户自己改过的步骤不动。
+{
+  const migration = 'builtin_regex_packs_cc_mid_system_fix_v1'
   const done = db.prepare('SELECT 1 FROM schema_migrations WHERE version = ?').get(migration)
   if (!done) {
     db.transaction(() => {
       const raw = db.prepare("SELECT value FROM settings WHERE key = 'regex_packs'").pluck().get() as string | undefined
       const current = raw === undefined ? [] : decodeSetting(raw, []) as RegexPack[]
-      const existingIds = new Set(current.map((p) => p?.id))
-      const toAdd = getBuiltinRegexPacks().filter((p) => !existingIds.has(p.id))
-      if (toAdd.length) {
-        const merged = [...current, ...toAdd]
+      const builtins = new Map(getBuiltinRegexPacks().map((p) => [p.id, p]))
+      let changed = false
+      const next = current.map((pack) => {
+        const fresh = pack?.id ? builtins.get(pack.id) : undefined
+        if (!fresh) return pack
+        const oldEnv = pack.steps?.find((s) => s.id === 'builtin-cc-slim-env')
+        const newEnv = fresh.steps?.find((s) => s.id === 'builtin-cc-slim-env')
+        if (!oldEnv || !newEnv || oldEnv.type !== 'script' || newEnv.type !== 'script') return pack
+        // 旧版默认脚本的特征：包含把中途 system 也并入 extraSystems 的写法，且不含新版 seenAssistant 守卫
+        const isOldDefault = oldEnv.code.includes('if (params.merge_system && text) {') && !oldEnv.code.includes('seenAssistant')
+        if (!isOldDefault || oldEnv.code === newEnv.code) return pack
+        changed = true
+        return { ...pack, steps: pack.steps.map((s) => (s.id === 'builtin-cc-slim-env' ? { ...s, code: newEnv.code } : s)) }
+      })
+      if (changed) {
         db.prepare("INSERT INTO settings(key, value) VALUES('regex_packs', ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value")
-          .run(encodeSetting(merged))
+          .run(encodeSetting(next))
+      }
+      db.prepare('INSERT INTO schema_migrations (version, completed_at) VALUES (?, ?)').run(migration, Date.now())
+    })()
+  }
+}
+
+// 内置正则包更新：同步删除新版 Claude Code 的训练能力限制声明段，并兼容压缩新版外部发送与隐私说教段。
+// 同样只替换未手动改过的旧版默认脚本，保留用户自定义改动。
+{
+  const migration = 'builtin_regex_packs_cc_slim_system_v2'
+  const done = db.prepare('SELECT 1 FROM schema_migrations WHERE version = ?').get(migration)
+  if (!done) {
+    db.transaction(() => {
+      const raw = db.prepare("SELECT value FROM settings WHERE key = 'regex_packs'").pluck().get() as string | undefined
+      const current = raw === undefined ? [] : decodeSetting(raw, []) as RegexPack[]
+      const builtins = new Map(getBuiltinRegexPacks().map((p) => [p.id, p]))
+      let changed = false
+      const next = current.map((pack) => {
+        const fresh = pack?.id ? builtins.get(pack.id) : undefined
+        if (!fresh) return pack
+        const oldSys = pack.steps?.find((s) => s.id === 'builtin-cc-slim-system')
+        const newSys = fresh.steps?.find((s) => s.id === 'builtin-cc-slim-system')
+        if (!oldSys || !newSys || oldSys.type !== 'script' || newSys.type !== 'script') return pack
+        // 严格比对：把本次新增改动还原后，与库里现有代码完全一致才视为未改动的旧版默认脚本
+        const addedTraining = "    // 模型训练能力限制声明（如 Opus 5.6 等）\n    /\\n?The training of [^\\n]*?included measures to limit advances[\\s\\S]*?suggest a different model\\.\\n*/g,\n"
+        const newPrivacy = "  // 合并并精简通用谨慎操作与隐私段（兼容新旧两版 Claude Code 开头）\n  text = text.replace(\n    /(?:For actions that are hard to reverse or outward-facing|Sending content to an external service publishes it)[\\s\\S]*?generic client name or ask the user\\./g,"
+        const oldPrivacy = "  // 合并并精简通用谨慎操作与隐私段\n  text = text.replace(\n    /For actions that are hard to reverse or outward-facing[\\s\\S]*?generic client name or ask the user\\./g,"
+        const expectedPrev = newSys.code.replace(newPrivacy, oldPrivacy)
+        const expectedOrig = expectedPrev.replace(addedTraining, '')
+        if ((oldSys.code !== expectedOrig && oldSys.code !== expectedPrev) || oldSys.code === newSys.code) return pack
+        changed = true
+        return { ...pack, steps: pack.steps.map((s) => (s.id === 'builtin-cc-slim-system' ? { ...s, code: newSys.code } : s)) }
+      })
+      if (changed) {
+        db.prepare("INSERT INTO settings(key, value) VALUES('regex_packs', ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value")
+          .run(encodeSetting(next))
       }
       db.prepare('INSERT INTO schema_migrations (version, completed_at) VALUES (?, ?)').run(migration, Date.now())
     })()
@@ -485,6 +563,10 @@ export function rowToChannel(r: ChannelRow): Channel {
     always_retry: !!r.always_retry,
     fake_stream: !!r.fake_stream,
     stream_tool_args: r.type === 'vertex' && !!r.stream_tool_args,
+    xml_tool_call: !!r.xml_tool_call,
+    xml_tool_call_retry: !!r.xml_tool_call && !!r.xml_tool_call_retry,
+    xml_tool_call_retry_max: Math.min(5, Math.max(1, Number(r.xml_tool_call_retry_max) || 2)),
+    xml_tool_call_prompt: r.xml_tool_call_prompt ?? null,
     proxy_pool: !!r.proxy_pool,
     proxy_pool_include: r.proxy_pool_include ?? null,
     proxy_pool_exclude: r.proxy_pool_exclude ?? null,
